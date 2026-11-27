@@ -117,15 +117,31 @@ class Engine:
             laptop_m = int(prof["vm_laptop_mode"]) if "vm_laptop_mode" in prof else None
             do("VM.回写策略", lambda: self._set_vm_tuning(dirty_cs, laptop_m))
 
-        # 3.5) 显示刷新率与 GPU 锁频（混合模式下不调 nvidia-smi，避免把独显从 D3cold 唤醒）
+        # 3.5) 显示刷新率与 GPU 锁频（混合模式下默认不调 nvidia-smi，避免把独显从 D3cold 唤醒；
+        # 若档位显式设置 dgpu_lock_in_hybrid=true 且处于插电态，允许施加/解除锁频以服务 AI/渲染）
         current = self.detect.mux_actual()
         core_max = prof.get("dgpu_core_max")
         mem_max = prof.get("dgpu_mem_max")
         mem_min = prof.get("dgpu_mem_min")
+        has_lock = bool(core_max or mem_max or mem_min)
         if current == "hybrid":
-            steps.append(Step("GPU.锁频", True,
-                              "混合模式下交由 RTD3/D3cold 休眠，跳过 nvidia-smi", skipped=True))
-        elif core_max or mem_max or mem_min:
+            ac_on = self.detect.ac_online()
+            if has_lock and prof.get("dgpu_lock_in_hybrid") and ac_on is not False:
+                parts = []
+                if core_max:
+                    parts.append(f"core≤{core_max}")
+                if mem_min and not mem_max:
+                    parts.append(f"mem≥{mem_min}")
+                elif mem_max:
+                    parts.append(f"mem≤{mem_max}")
+                do("GPU.锁频 " + " ".join(parts),
+                   lambda: self._lock_gpu(core_max, mem_max, mem_min))
+            elif not has_lock and ac_on is True and GpuBackend.power_state() == "D0":
+                do("GPU.解除锁频", self._unlock_gpu)
+            else:
+                steps.append(Step("GPU.锁频", True,
+                                  "混合模式下交由 RTD3/D3cold 休眠，跳过 nvidia-smi", skipped=True))
+        elif has_lock:
             parts = []
             if core_max:
                 parts.append(f"core≤{core_max}")
