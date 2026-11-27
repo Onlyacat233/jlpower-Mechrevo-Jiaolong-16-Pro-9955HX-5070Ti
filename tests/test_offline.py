@@ -115,6 +115,8 @@ class TestEngineAndDaemon(unittest.TestCase):
              patch.object(eng.cpu, "apply_co", return_value=Step("CPU.co", True, "ok")), \
              patch.object(eng.gpu, "set_powerd", return_value=Step("GPU.powerd", True, "ok")), \
              patch.object(eng.gpu, "set_ctgp", return_value=Step("GPU.ctgp", True, "ok")), \
+             patch.object(eng.gpu, "set_clock_offsets", return_value=Step("GPU.偏移", True, "ok")), \
+             patch.object(eng, "_set_igpu_dpm", return_value=Step("iGPU.dpm", True, "ok")), \
              patch.object(eng, "_set_pcie_aspm", return_value=Step("PCIe.aspm", True, "ok")), \
              patch.object(eng, "_set_vm_tuning", return_value=Step("VM.回写策略", True, "ok")), \
              patch.object(eng, "_unlock_gpu", return_value=Step("GPU.unlock", True, "ok")):
@@ -188,6 +190,7 @@ class TestEngineAndDaemon(unittest.TestCase):
              patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")), \
              patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
              patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
+             patch.object(eng.gpu, "set_clock_offsets", return_value=Step("O", True, "ok")), \
              patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")), \
              patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
              patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
@@ -728,6 +731,9 @@ class TestLinuxFixIntegration(unittest.TestCase):
                      patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")), \
                      patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
                      patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
+                     patch.object(eng.gpu, "set_clock_offsets", return_value=Step("O", True, "ok")), \
+                     patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")), \
+                     patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
                      patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
                      patch.object(eng, "_lock_gpu", return_value=Step("L", True, "ok")) as m_lock:
                     with patch.object(eng.detect, "mux_actual", return_value="hybrid"):
@@ -771,6 +777,63 @@ class TestLinuxFixIntegration(unittest.TestCase):
         r = subprocess.run(["sh", "-n", str(ROOT / "systemd/50-jlpower-resume.sh")],
                            capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_ac_performance_epp_floor_and_nvml_offsets(self) -> None:
+        from jlpower.backends import GpuBackend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                eng = Engine(load_config(ROOT / "etc"))
+                epp_game, _ = eng.effective_epp("game", 0xA0)
+                epp_ai, _ = eng.effective_epp("ai", 0xA0)
+                epp_office, _ = eng.effective_epp("office", 0xA0)
+                self.assertEqual(epp_game, "performance")
+                self.assertEqual(epp_ai, "balance_performance")
+                self.assertEqual(epp_office, "power")
+
+                with patch.object(eng.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")), \
+                     patch.object(eng.cpu, "set_epp", return_value=Step("E", True, "ok")), \
+                     patch.object(eng.cpu, "set_boost", return_value=Step("B", True, "ok")), \
+                     patch.object(eng.cpu, "set_max_mhz", return_value=Step("M", True, "ok")), \
+                     patch.object(eng.cpu, "apply_ppt", return_value=Step("P", True, "ok")), \
+                     patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")), \
+                     patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
+                     patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
+                     patch.object(eng.gpu, "set_clock_offsets", return_value=Step("O", True, "ok")) as m_off, \
+                     patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")), \
+                     patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
+                     patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
+                     patch.object(eng, "_unlock_gpu", return_value=Step("U", True, "ok")), \
+                     patch.object(eng.detect, "mux_actual", return_value="direct"):
+                    eng.apply("game")
+                    eng.apply("office")
+                self.assertEqual(m_off.call_args_list[0].args, (180, 500))
+                self.assertEqual(m_off.call_args_list[1].args, (0, 0))
+
+        with patch.object(GpuBackend, "power_state", return_value="D3cold"), \
+             patch("ctypes.CDLL") as m_cdll:
+            st_skip = GpuBackend.set_clock_offsets(0, 0)
+        m_cdll.assert_not_called()
+        self.assertTrue(st_skip.ok)
+        self.assertTrue(st_skip.skipped)
+
+        state = {"core": 0, "mem": 0}
+        fake_nvml = MagicMock()
+        fake_nvml.nvmlInit_v2.return_value = 0
+        fake_nvml.nvmlDeviceGetHandleByIndex_v2.return_value = 0
+        fake_nvml.nvmlDeviceSetGpcClkVfOffset.side_effect = lambda _d, v: (state.__setitem__("core", v.value) or 0)
+        fake_nvml.nvmlDeviceSetMemClkVfOffset.side_effect = lambda _d, v: (state.__setitem__("mem", v.value) or 0)
+        fake_nvml.nvmlDeviceGetGpcClkVfOffset.side_effect = lambda _d, p: (setattr(p._obj, "value", state["core"]) or 0)
+        fake_nvml.nvmlDeviceGetMemClkVfOffset.side_effect = lambda _d, p: (setattr(p._obj, "value", state["mem"]) or 0)
+        with patch.object(GpuBackend, "power_state", return_value="D0"), \
+             patch("ctypes.CDLL", return_value=fake_nvml):
+            st_clamp = GpuBackend.set_clock_offsets(999, -999)
+        self.assertTrue(st_clamp.ok)
+        self.assertEqual(state, {"core": 300, "mem": -500})
+        self.assertIn("已夹紧", st_clamp.detail)
 
 
 if __name__ == "__main__":
