@@ -578,5 +578,140 @@ class TestTrayAndService(unittest.TestCase):
                 self.assertIn("daemon 不可用: GetStatus 失败", lines[0])
 
 
+class TestLinuxFixIntegration(unittest.TestCase):
+    @staticmethod
+    def _load_acpi_patch():
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("jlpower_acpi_patch", str(ROOT / "bin/jlpower-acpi-patch"))
+        spec = importlib.util.spec_from_loader("jlpower_acpi_patch", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_pciehp_scan_status_unbind_on_fake_sysfs(self) -> None:
+        script = str(ROOT / "bin/jlpower-pciehp")
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            pci_root = tp / "pci" / "devices"
+            pci_root.mkdir(parents=True)
+            drv_dir = tp / "bus" / "pci_express" / "drivers" / "pciehp"
+            drv_dir.mkdir(parents=True)
+            unbind_file = drv_dir / "unbind"
+            unbind_file.write_text("", encoding="utf-8")
+
+            port_dir = tp / "devices" / "pci0000:00" / "0000:00:01.1"
+            gpu_dir = port_dir / "0000:01:00.0"
+            gpu_dir.mkdir(parents=True)
+            (gpu_dir / "vendor").write_text("0x10de\n", encoding="utf-8")
+            (gpu_dir / "class").write_text("0x030000\n", encoding="utf-8")
+            (pci_root / "0000:01:00.0").symlink_to(gpu_dir)
+
+            svc_dir = port_dir / "0000:00:01.1:pcie004"
+            svc_dir.mkdir()
+            (svc_dir / "driver").symlink_to(drv_dir)
+
+            env = os.environ.copy()
+            env["JLPOWER_PCI_ROOT"] = str(pci_root)
+            env["JLPOWER_PCIEHP_DRV"] = str(drv_dir)
+
+            r_scan = subprocess.run([script, "--scan"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r_scan.returncode, 0, r_scan.stderr)
+            self.assertIn("0000:00:01.1:pcie004", r_scan.stdout)
+            self.assertIn("pciehp", r_scan.stdout)
+
+            r_st1 = subprocess.run([script, "--status"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r_st1.returncode, 1)
+
+            r_ub = subprocess.run([script, "--unbind"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r_ub.returncode, 0)
+            self.assertEqual(unbind_file.read_text(encoding="utf-8"), "0000:00:01.1:pcie004")
+
+            # 模拟解绑后移除 driver 软链
+            (svc_dir / "driver").unlink()
+            r_st2 = subprocess.run([script, "--status"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r_st2.returncode, 0)
+
+            r_bad = subprocess.run([script, "--bad"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r_bad.returncode, 2)
+
+        unit_text = (ROOT / "systemd/jlpower-pciehp.service").read_text(encoding="utf-8")
+        self.assertIn("Before=sleep.target", unit_text)
+        self.assertIn("RemainAfterExit=no", unit_text)
+        self.assertIn("ExecStart=-/usr/local/bin/jlpower-pciehp --unbind", unit_text)
+
+    def test_acpi_patch_cpmacpv4_upeprpl_and_mkinitcpio_hooks(self) -> None:
+        mod = self._load_acpi_patch()
+
+        sample_audio = '''DefinitionBlock ("", "SSDT", 2, "AMD", "CPMACPV4", 0x00000001)
+{
+    Method (M276, 0, Serialized)
+    {
+        If (!(M278 ^ M279))
+        {
+            M460 ("FEA-ASL-CpmPowerGateOn-1-End\\n", Zero, Zero, Zero, Zero, Zero, Zero)
+            Release (M27E)
+            Return (Zero)
+        }
+        If ((APGE == One))
+        {
+            If ((M27A == One))
+            {
+                Local0 = M017 (Zero, 0x08, One, 0x19, Zero, 0x08)
+                Local1 = M019 (Local0, Zero, 0x05, Zero)
+                If (((Local0 != Zero) && (Local0 != 0xFF)))
+                {
+                    If ((Local1 != 0xFFFFFFFF))
+                    {
+                        M27D ()
+                    }
+                }
+            }
+        }
+    }
+}
+'''
+        patched_audio = mod.patch_cpmacpv4(sample_audio)
+        self.assertIn('"CPMACPV4", 0x00000002', patched_audio)
+        self.assertIn("0x01241020", patched_audio)
+        self.assertIn("While ((Local5 != Zero))", patched_audio)
+        self.assertIn("M250 (Zero, Zero, Zero, 0x0124101C, One)", patched_audio)
+
+        with self.assertRaises(ValueError):
+            mod.patch_cpmacpv4(sample_audio.replace("M27D ()", "Noop"))
+
+        sample_d3 = '''DefinitionBlock ("", "SSDT", 2, "AMD", "UPEPRPL ", 0x00000001)
+{
+                        Case (0x04)
+                        {
+                            If ((\\_SB.ACDC.RTAC == 0x20))
+                            {
+                                \\_SB.PCI0.SBRG.EC0.EYER = \\_SB.ACDC.YARR /* External reference */
+                                \\_SB.PCI0.SBRG.EC0.EMON = \\_SB.ACDC.MONR /* External reference */
+                            }
+                            Else
+                            {
+                                \\_SB.PCI0.SBRG.EC0.EYER = Zero
+                                \\_SB.PCI0.SBRG.EC0.EMON = Zero
+                            }
+                        }
+}
+'''
+        patched_d3 = mod.patch_upeprpl(sample_d3)
+        self.assertIn('"UPEPRPL ", 0x00000002', patched_d3)
+        self.assertIn("If (CondRefOf (\\_SB.ACDC.RTAC))", patched_d3)
+
+        with self.assertRaises(ValueError):
+            mod.patch_upeprpl("DefinitionBlock (\"\", \"SSDT\", 2, \"AMD\", \"UPEPRPL \", 0x00000001) {}")
+
+        conf = "HOOKS=(base systemd microcode autodetect modconf block filesystems)\n"
+        conf_on, changed1 = mod.ensure_mkinitcpio_hook(conf, True)
+        self.assertTrue(changed1)
+        self.assertIn("microcode acpi_override autodetect", conf_on)
+        conf_off, changed2 = mod.ensure_mkinitcpio_hook(conf_on, False)
+        self.assertTrue(changed2)
+        self.assertEqual(conf_off, conf)
+
+
 if __name__ == "__main__":
     unittest.main()
