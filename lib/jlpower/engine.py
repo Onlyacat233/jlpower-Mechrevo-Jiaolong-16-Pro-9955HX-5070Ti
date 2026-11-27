@@ -53,7 +53,8 @@ class Engine:
                 st = self.ec.set_perf_mode(prof["ec_perf"])
                 if st.skipped and prof["ec_perf"] == "beast" and self.ec.available:
                     cur_ec = self.ec.current_mode()
-                    if cur_ec.get("value") != int(self.cfg.get("ec.perf_beast", 0x30)):
+                    beast_val = int(self.cfg.get("ec.perf_beast", 0x30))
+                    if cur_ec.get("value") not in (beast_val, 0x10):
                         st.detail = (f"{st.detail}；当前为 {cur_ec.get('label')}，"
                                      "建议按物理性能键切到狂暴 (0x30) 解锁 133–140W TGP")
                 return st
