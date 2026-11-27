@@ -68,7 +68,7 @@ gdbus call --session --dest org.jlpower.User --object-path /org/jlpower/User \
 | 档位 | 键 | EC 模式 | CPU | dGPU | MUX |
 |---|---|---|---|---|---|
 | `game` 游戏/重载 | F1 | 狂暴 | EPP=performance，boost 开，不限频 | Dynamic Boost 开 | 独显直连 |
-| `ai` AI/渲染 | F2 | 狂暴 | EPP=balance_performance，PPT 45/55/50W | Boost 开，cTGP+10，V/F +375/+1500（上限 3050MHz） | 独显直连（混合插电可锁频） |
+| `ai` AI/渲染 | F2 | 狂暴 | EPP=balance_performance，PPT 45/55/50W | Boost 开，cTGP+10，V/F +350/+1500（上限 3050MHz） | 独显直连（混合插电可锁频） |
 | `office` 插电办公 | F3 | 均衡 | EPP=balance_performance，boost 开 | Boost 开 | 混合 |
 | `present` 会议/演示 | F4 | 均衡 | EPP=balance_power，限 3.0GHz | Boost 开 | 不动 |
 | `silent` 夜深静音 | F5 | 办公+静音 | EPP=power，boost 关，限 2.4GHz，PPT 25W | Boost 关 | 混合 |

@@ -32,7 +32,7 @@ dgpu_core_offset = 300
 dgpu_mem_offset  = 1500
 dgpu_mem_min     = 14001
 mux           = "direct"
-cpu_co        = -35   # 本机实测：双 CCD 125/145/135W + 32 线程 -35 稳定通过
+cpu_co        = -20   # 双 CCD 保守值：-35 在双 CCD 轻载/PPT 骤降瞬态下曾触发 CPU 8 位翻转 Oops
 refresh_hz    = 300
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"
@@ -40,7 +40,7 @@ vm_dirty_writeback = 500
 
 [profiles.ai]
 label = "AI / 渲染"
-desc  = "dGPU V/F 曲线降压超频（+375/+1500, 上限 3050MHz），CPU 降功耗让出热/电预算。"
+desc  = "dGPU V/F 曲线降压超频（+350/+1500, 上限 3050MHz），CPU 降功耗让出热/电预算。"
 ec_perf       = "beast"
 ec_quiet      = 0
 cpu_epp       = "balance_performance"
@@ -50,12 +50,12 @@ cpu_max_mhz   = 0
 cpu_ppt       = { stapm = 45, fast = 55, slow = 50, tctl = 90 }
 dgpu_powerd   = true
 ctgp_offset   = 10
-dgpu_core_offset = 375
+dgpu_core_offset = 350
 dgpu_core_max    = 3050
 dgpu_mem_offset  = 1500
 dgpu_lock_in_hybrid = true
 mux           = "direct"
-cpu_co        = -35   # 本机实测：-35 完整精测通过
+cpu_co        = -20   # 双 CCD 保守值：-35 在双 CCD 轻载/PPT 骤降瞬态下曾触发 CPU 8 位翻转 Oops
 refresh_hz    = 300
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"
@@ -72,7 +72,7 @@ cpu_max_mhz   = 0
 dgpu_powerd   = true
 ctgp_offset   = 0
 # mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
-cpu_co        = -30   # 本机实测：-35 完整精测通过，按负载留余量
+cpu_co        = -20   # 双 CCD 保守值：-35 在双 CCD 轻载/PPT 骤降瞬态下曾触发 CPU 8 位翻转 Oops
 refresh_hz    = 240
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"
@@ -90,7 +90,7 @@ cpu_ppt       = { stapm = 35, fast = 45, slow = 40, tctl = 85 }
 dgpu_powerd   = false
 ctgp_offset   = 0
 # mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
-cpu_co        = -35   # 本机实测：-35 完整精测通过，按负载留余量
+cpu_co        = -20   # 双 CCD 保守值：-35 在双 CCD 轻载/PPT 骤降瞬态下曾触发 CPU 8 位翻转 Oops
 refresh_hz    = 60
 dgpu_core_max = 1200
 dgpu_mem_max  = 810
@@ -110,7 +110,7 @@ cpu_ppt       = { stapm = 25, fast = 35, slow = 30, tctl = 80 }
 dgpu_powerd   = false
 ctgp_offset   = 0
 # mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
-cpu_co        = -35   # 本机实测：-35 完整精测通过，按负载留余量
+cpu_co        = -20   # 双 CCD 保守值：-35 在双 CCD 轻载/PPT 骤降瞬态下曾触发 CPU 8 位翻转 Oops
 refresh_hz    = 60
 dgpu_core_max = 1200
 dgpu_mem_max  = 810
@@ -129,7 +129,7 @@ cpu_boost     = 1
 cpu_max_mhz   = 3000
 dgpu_powerd   = true
 ctgp_offset   = 0
-cpu_co        = -30   # 本机实测：-35 完整精测通过，按负载留余量
+cpu_co        = -20   # 双 CCD 保守值：-35 在双 CCD 轻载/PPT 骤降瞬态下曾触发 CPU 8 位翻转 Oops
 refresh_hz    = 240
 dgpu_core_max = 1200
 dgpu_mem_max  = 810
