@@ -49,7 +49,16 @@ class Engine:
 
         # 1) EC：性能模式 / 静音位
         if "ec_perf" in prof:
-            do(f"EC.perf={prof['ec_perf']}", lambda: self.ec.set_perf_mode(prof["ec_perf"]))
+            def _do_ec_perf() -> Step:
+                st = self.ec.set_perf_mode(prof["ec_perf"])
+                if st.skipped and prof["ec_perf"] == "beast" and self.ec.available:
+                    cur_ec = self.ec.current_mode()
+                    beast_val = int(self.cfg.get("ec.perf_beast", 0x30))
+                    if cur_ec.get("value") not in (beast_val, 0x10):
+                        st.detail = (f"{st.detail}；当前为 {cur_ec.get('label')}，"
+                                     "建议按物理性能键切到狂暴 (0x30) 解锁 133–140W TGP")
+                return st
+            do(f"EC.perf={prof['ec_perf']}", _do_ec_perf)
         if "ec_quiet" in prof:
             do(f"EC.quiet={int(prof['ec_quiet'])}",
                lambda: self.ec.set_quiet_boost(int(prof["ec_quiet"])))
@@ -84,13 +93,17 @@ class Engine:
         if "cpu_co" in prof:
             do(f"CPU.co={prof['cpu_co']}", lambda: self.cpu.apply_co(int(prof["cpu_co"])))
 
-        # 3) GPU：Dynamic Boost / cTGP
+        # 3) GPU：Dynamic Boost / cTGP / V/F 频率偏移
         if "dgpu_powerd" in prof:
             do(f"GPU.powerd={bool(prof['dgpu_powerd'])}",
                lambda: self.gpu.set_powerd(bool(prof["dgpu_powerd"])))
         if "ctgp_offset" in prof:
             do(f"GPU.ctgp={prof['ctgp_offset']}",
                lambda: self.gpu.set_ctgp(int(prof["ctgp_offset"])))
+        core_off = int(prof.get("dgpu_core_offset") or 0)
+        mem_off = int(prof.get("dgpu_mem_offset") or 0)
+        do(f"GPU.偏移({core_off:+d}/{mem_off:+d}MHz)",
+           lambda: self.gpu.set_clock_offsets(core_off, mem_off))
 
         # 3.2) iGPU DPM、PCIe ASPM 与 VM 脏页回写策略
         if "igpu_dpm" in prof:
@@ -170,6 +183,7 @@ class Engine:
             self.cpu.apply_co(0),
             self.gpu.set_powerd(False),
             self.gpu.set_ctgp(0),
+            self.gpu.set_clock_offsets(0, 0),
             (Step("GPU.解除锁频", True, "混合模式独显休眠中，跳过 nvidia-smi", skipped=True)
              if skip_unlock else self._unlock_gpu()),
             self._set_igpu_dpm("auto"),
@@ -214,9 +228,11 @@ class Engine:
         返回 (epp, source):
           - sync_cpu_with_key=false: 直接用档位 cpu_epp
           - 档位为省电封顶 (cpu_epp == "power"): 强制 "power"，避免物理键均衡/EC 0x00 拉高功耗
-          - 其余情况: 优先按物理键 (0xA0/0x20/0x30) 映射；若 EC 在非标准态 (如 0x00) 则回退档位 cpu_epp
+          - 其余情况: 优先按物理键 (0xA0/0x20/0x30) 映射；若设置了 cpu_epp_floor=true
+            且物理键 EPP 低于档位 cpu_epp，则保底使用档位 cpu_epp；若 EC 在非标准态则回退档位 cpu_epp
         """
-        prof_epp = (self.cfg.profiles.get(profile_name) or {}).get("cpu_epp")
+        prof = self.cfg.profiles.get(profile_name) or {}
+        prof_epp = prof.get("cpu_epp")
         if not self.cfg.get("ec.sync_cpu_with_key", True):
             return prof_epp, "profile"
         if prof_epp == "power":
@@ -228,6 +244,9 @@ class Engine:
         }
         key_epp = mapping.get(ec_val) if ec_val is not None else None
         if key_epp:
+            if prof.get("cpu_epp_floor") and prof_epp in EPP_RANK and key_epp in EPP_RANK:
+                if EPP_RANK[key_epp] < EPP_RANK[prof_epp]:
+                    return prof_epp, f"重载档位保底 {prof_epp}"
             return key_epp, "key"
         if prof_epp:
             return prof_epp, "EC 非标准态，回退档位 EPP"

@@ -748,6 +748,55 @@ class GpuBackend:
             return step
         return Step(f"GPU.ctgp={offset}", False, "既没有 ctgp_offset 也无法访问 EC")
 
+    @staticmethod
+    def set_clock_offsets(core_mhz: int, mem_mhz: int) -> Step:
+        """通过 NVML 设置核心/显存 V/F 曲线偏移（MHz）。"""
+        import ctypes
+
+        core_req, mem_req = int(core_mhz), int(mem_mhz)
+        core = clamp(core_req, -300, 300)
+        mem = clamp(mem_req, -500, 1500)
+        label = f"GPU.偏移({core:+d}/{mem:+d}MHz)"
+
+        if core == 0 and mem == 0 and GpuBackend.power_state() in ("D3hot", "D3cold"):
+            return Step(label, True, "独显休眠中，跳过 NVML 复位", skipped=True)
+
+        try:
+            nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        except OSError as exc:
+            return Step(label, True, f"未加载 libnvidia-ml ({exc})，跳过", skipped=True)
+
+        inited = False
+        try:
+            rc = nvml.nvmlInit_v2()
+            if rc != 0:
+                return Step(label, False, f"nvmlInit_v2 返回 {rc}")
+            inited = True
+            dev = ctypes.c_void_p()
+            rc = nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev))
+            if rc != 0:
+                return Step(label, False, f"nvmlDeviceGetHandleByIndex_v2 返回 {rc}")
+
+            rc_c = nvml.nvmlDeviceSetGpcClkVfOffset(dev, ctypes.c_int(core))
+            rc_m = nvml.nvmlDeviceSetMemClkVfOffset(dev, ctypes.c_int(mem))
+            if rc_c != 0 or rc_m != 0:
+                return Step(label, False, f"NVML 写入失败 core_rc={rc_c} mem_rc={rc_m}")
+
+            c_back, m_back = ctypes.c_int(), ctypes.c_int()
+            nvml.nvmlDeviceGetGpcClkVfOffset(dev, ctypes.byref(c_back))
+            nvml.nvmlDeviceGetMemClkVfOffset(dev, ctypes.byref(m_back))
+            ok = (c_back.value == core and m_back.value == mem)
+            clamped_note = "（已夹紧）" if (core != core_req or mem != mem_req) else ""
+            return Step(label, ok, f"core={c_back.value:+d}MHz mem={m_back.value:+d}MHz{clamped_note}")
+        except (AttributeError, OSError) as exc:
+            return Step(label, False, f"NVML 调用异常: {exc}")
+        finally:
+            if inited:
+                try:
+                    nvml.nvmlShutdown()
+                except Exception:
+                    pass
+
 
 # ============================================================ detect =========
 class Detect:
