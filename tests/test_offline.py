@@ -188,6 +188,7 @@ class TestEngineAndDaemon(unittest.TestCase):
              patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")), \
              patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
              patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
+             patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")), \
              patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
              patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
              patch.object(eng, "_unlock_gpu", return_value=Step("U", True, "ok")):
@@ -456,13 +457,13 @@ class TestTrayAndService(unittest.TestCase):
         self.assertIn("/proc/sys/vm", unit_text)
 
     def test_sleep_safe_configs_keep_aspm_and_nic_untouched(self) -> None:
-        profiles_text = (ROOT / "etc/profiles.toml").read_text(encoding="utf-8")
         udev_text = (ROOT / "etc/udev/61-jlpower-autosuspend.rules").read_text(encoding="utf-8")
         hook_text = (ROOT / "systemd/50-jlpower-resume.sh").read_text(encoding="utf-8")
-        self.assertNotIn("pcie_aspm", profiles_text)
         self.assertNotIn("0000:05:00.0", udev_text)
         self.assertNotIn("0000:06:00.0", udev_text)
-        self.assertNotIn("pcie_aspm", hook_text)
+        self.assertIn("pre)", hook_text)
+        self.assertIn("performance", hook_text)
+        self.assertIn("/sys/module/pcie_aspm/parameters/policy", hook_text)
 
     def test_battery_optimizations_lock_gpu_effective_epp_aspm_vm(self) -> None:
         import jlpower.engine as eng_mod
@@ -711,6 +712,65 @@ class TestLinuxFixIntegration(unittest.TestCase):
         conf_off, changed2 = mod.ensure_mkinitcpio_hook(conf_on, False)
         self.assertTrue(changed2)
         self.assertEqual(conf_off, conf)
+
+    def test_hybrid_mode_skips_nvidia_smi_clock_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                eng = Engine(load_config(ROOT / "etc"))
+                with patch.object(eng.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")), \
+                     patch.object(eng.cpu, "set_epp", return_value=Step("E", True, "ok")), \
+                     patch.object(eng.cpu, "set_boost", return_value=Step("B", True, "ok")), \
+                     patch.object(eng.cpu, "set_max_mhz", return_value=Step("M", True, "ok")), \
+                     patch.object(eng.cpu, "apply_ppt", return_value=Step("P", True, "ok")), \
+                     patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")), \
+                     patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
+                     patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
+                     patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
+                     patch.object(eng, "_lock_gpu", return_value=Step("L", True, "ok")) as m_lock:
+                    with patch.object(eng.detect, "mux_actual", return_value="hybrid"):
+                        res_h = eng.apply("battery")
+                    m_lock.assert_not_called()
+                    self.assertTrue(any(s["name"] == "GPU.锁频" and s["skipped"] for s in res_h["steps"]))
+
+                    with patch.object(eng.detect, "mux_actual", return_value="direct"):
+                        eng.apply("battery")
+                    m_lock.assert_called_once_with(1200, 810)
+
+    def test_set_igpu_dpm_states(self) -> None:
+        from jlpower.engine import ASPM_POLICIES, IGPU_DPM_LEVELS
+        bad = Engine._set_igpu_dpm("invalid")
+        self.assertFalse(bad.ok)
+
+        with patch.object(Engine, "_find_igpu_dpm_path", return_value=None):
+            missing = Engine._set_igpu_dpm("low")
+        self.assertTrue(missing.ok)
+        self.assertTrue(missing.skipped)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dpm = Path(tmp) / "power_dpm_force_performance_level"
+            dpm.write_text("auto\n", encoding="utf-8")
+            with patch.object(Engine, "_find_igpu_dpm_path", return_value=str(dpm)):
+                ok = Engine._set_igpu_dpm("low")
+            self.assertTrue(ok.ok)
+            self.assertFalse(ok.skipped)
+            self.assertEqual(dpm.read_text(encoding="utf-8").strip(), "low")
+
+        cfg = load_config(ROOT / "etc")
+        for name in cfg.profile_names:
+            prof = cfg.profile(name)
+            self.assertNotIn("vm_laptop_mode", prof)
+            if "igpu_dpm" in prof:
+                self.assertIn(prof["igpu_dpm"], IGPU_DPM_LEVELS)
+            if "pcie_aspm" in prof:
+                self.assertIn(prof["pcie_aspm"], ASPM_POLICIES)
+
+    def test_resume_hook_shell_syntax(self) -> None:
+        r = subprocess.run(["sh", "-n", str(ROOT / "systemd/50-jlpower-resume.sh")],
+                           capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":

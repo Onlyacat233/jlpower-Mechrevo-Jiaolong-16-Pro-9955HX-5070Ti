@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import glob
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from .backends import CpuBackend, Detect, ECBackend, GpuBackend, MuxBackend
@@ -13,6 +15,7 @@ from .core import Config, State, Step, log, read_text, write_text
 EPP_RANK = {"power": 0, "balance_power": 1, "balance_performance": 2, "performance": 3}
 ASPM_POLICIES = ("default", "performance", "powersave", "powersupersave")
 ASPM_POLICY_PATH = "/sys/module/pcie_aspm/parameters/policy"
+IGPU_DPM_LEVELS = ("auto", "low", "high")
 VM_DIRTY_WRITEBACK_PATH = "/proc/sys/vm/dirty_writeback_centisecs"
 VM_LAPTOP_MODE_PATH = "/proc/sys/vm/laptop_mode"
 
@@ -89,7 +92,10 @@ class Engine:
             do(f"GPU.ctgp={prof['ctgp_offset']}",
                lambda: self.gpu.set_ctgp(int(prof["ctgp_offset"])))
 
-        # 3.2) PCIe ASPM 与 VM 脏页回写策略
+        # 3.2) iGPU DPM、PCIe ASPM 与 VM 脏页回写策略
+        if "igpu_dpm" in prof:
+            do(f"iGPU.dpm={prof['igpu_dpm']}",
+               lambda: self._set_igpu_dpm(str(prof["igpu_dpm"])))
         if "pcie_aspm" in prof:
             do(f"PCIe.aspm={prof['pcie_aspm']}",
                lambda: self._set_pcie_aspm(str(prof["pcie_aspm"])))
@@ -98,11 +104,14 @@ class Engine:
             laptop_m = int(prof["vm_laptop_mode"]) if "vm_laptop_mode" in prof else None
             do("VM.回写策略", lambda: self._set_vm_tuning(dirty_cs, laptop_m))
 
-        # 3.5) 显示刷新率（按档位；没配就不动）
-        # GPU 频率策略：拔电时压显存频率能省 20W+（9001→810MHz）
+        # 3.5) 显示刷新率与 GPU 锁频（混合模式下不调 nvidia-smi，避免把独显从 D3cold 唤醒）
+        current = self.detect.mux_actual()
         core_max = prof.get("dgpu_core_max")
         mem_max = prof.get("dgpu_mem_max")
-        if core_max or mem_max:
+        if current == "hybrid":
+            steps.append(Step("GPU.锁频", True,
+                              "混合模式下交由 RTD3/D3cold 休眠，跳过 nvidia-smi", skipped=True))
+        elif core_max or mem_max:
             do(f"GPU.锁频 core≤{core_max or 'auto'} mem≤{mem_max or 'auto'}",
                lambda: self._lock_gpu(core_max, mem_max))
         else:
@@ -116,7 +125,6 @@ class Engine:
 
         # 4) MUX：只算意图，不在这里写（要重启，必须经用户确认）
         want = prof.get("mux")
-        current = self.detect.mux_actual()
         mux_pending = ""
         if want in ("direct", "hybrid") and want != current:
             mux_pending = want
@@ -150,6 +158,8 @@ class Engine:
     # ------------------------------------------------------------- restore --
     def restore(self) -> dict[str, Any]:
         """回到出厂风格的安全状态（不改 MUX）。"""
+        skip_unlock = (self.detect.mux_actual() == "hybrid"
+                       and GpuBackend.power_state() in ("D3hot", "D3cold"))
         steps = [
             self.ec.set_quiet_boost(0),
             self.ec.set_perf_mode("balanced", force=True),
@@ -160,8 +170,11 @@ class Engine:
             self.cpu.apply_co(0),
             self.gpu.set_powerd(False),
             self.gpu.set_ctgp(0),
-            self._unlock_gpu(),
-            self._set_vm_tuning(500, 0),
+            (Step("GPU.解除锁频", True, "混合模式独显休眠中，跳过 nvidia-smi", skipped=True)
+             if skip_unlock else self._unlock_gpu()),
+            self._set_igpu_dpm("auto"),
+            self._set_pcie_aspm("performance"),
+            self._set_vm_tuning(500, None),
         ]
         ok = all(s.ok or s.skipped for s in steps)
         on_ac = self.cfg.get("general.on_ac", "office")
@@ -219,6 +232,39 @@ class Engine:
         if prof_epp:
             return prof_epp, "EC 非标准态，回退档位 EPP"
         return None, ""
+
+    @staticmethod
+    def _find_igpu_dpm_path() -> str | None:
+        """定位 AMD 核显（vendor 0x1002）的 power_dpm_force_performance_level 节点。"""
+        for card in sorted(glob.glob("/sys/class/drm/card*/device")):
+            vendor_p = Path(card) / "vendor"
+            dpm_p = Path(card) / "power_dpm_force_performance_level"
+            try:
+                if vendor_p.read_text().strip().lower() == "0x1002" and dpm_p.exists():
+                    return str(dpm_p)
+            except OSError:
+                continue
+        fallback = Path("/sys/bus/pci/devices/0000:06:00.0/power_dpm_force_performance_level")
+        if fallback.exists():
+            return str(fallback)
+        return None
+
+    @staticmethod
+    def _set_igpu_dpm(level: str) -> Step:
+        level = level.strip()
+        if level not in IGPU_DPM_LEVELS:
+            return Step(f"iGPU.dpm={level}", False, f"非法档位（可选 {IGPU_DPM_LEVELS}）")
+        path = Engine._find_igpu_dpm_path()
+        if not path:
+            return Step(f"iGPU.dpm={level}", True, "未检测到 AMD 核显 DPM 节点，跳过", skipped=True)
+        try:
+            write_text(path, level)
+            cur = read_text(path)
+        except (FileNotFoundError, PermissionError):
+            return Step(f"iGPU.dpm={level}", True, "核显 DPM 节点不可写，跳过", skipped=True)
+        except OSError as exc:
+            return Step(f"iGPU.dpm={level}", False, str(exc))
+        return Step(f"iGPU.dpm={level}", cur == level, cur)
 
     @staticmethod
     def _set_pcie_aspm(policy: str) -> Step:

@@ -29,8 +29,9 @@ ctgp_offset   = 0
 mux           = "direct"
 cpu_co        = -25   # 本机实测：-35 完整精测通过，按负载留余量
 refresh_hz    = 300
+igpu_dpm      = "auto"
+pcie_aspm     = "performance"
 vm_dirty_writeback = 500
-vm_laptop_mode     = 0
 
 [profiles.ai]
 label = "AI / 渲染"
@@ -46,8 +47,9 @@ ctgp_offset   = 10
 mux           = "direct"
 cpu_co        = -25   # 本机实测：-35 完整精测通过，按负载留余量
 refresh_hz    = 300
+igpu_dpm      = "auto"
+pcie_aspm     = "performance"
 vm_dirty_writeback = 500
-vm_laptop_mode     = 0
 
 [profiles.office]
 label = "插电办公"
@@ -62,8 +64,9 @@ ctgp_offset   = 0
 # mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
 cpu_co        = -30   # 本机实测：-35 完整精测通过，按负载留余量
 refresh_hz    = 240
+igpu_dpm      = "auto"
+pcie_aspm     = "performance"
 vm_dirty_writeback = 500
-vm_laptop_mode     = 0
 
 [profiles.battery]
 label = "拔电续航"
@@ -81,8 +84,9 @@ cpu_co        = -35   # 本机实测：-35 完整精测通过，按负载留余�
 refresh_hz    = 60
 dgpu_core_max = 1200
 dgpu_mem_max  = 810
+igpu_dpm      = "low"
+pcie_aspm     = "powersave"
 vm_dirty_writeback = 1500
-vm_laptop_mode     = 5
 
 [profiles.silent]
 label = "夜深静音"
@@ -100,8 +104,9 @@ cpu_co        = -35   # 本机实测：-35 完整精测通过，按负载留余�
 refresh_hz    = 60
 dgpu_core_max = 1200
 dgpu_mem_max  = 810
+igpu_dpm      = "low"
+pcie_aspm     = "powersave"
 vm_dirty_writeback = 1500
-vm_laptop_mode     = 5
 
 [profiles.present]
 label = "会议 / 演示"
@@ -118,6 +123,7 @@ cpu_co        = -30   # 本机实测：-35 完整精测通过，按负载留余�
 refresh_hz    = 240
 dgpu_core_max = 1200
 dgpu_mem_max  = 810
+igpu_dpm      = "auto"
+pcie_aspm     = "performance"
 vm_dirty_writeback = 500
-vm_laptop_mode     = 0
 

@@ -113,8 +113,10 @@ sudo jlpower-tune report              # 结果表
 
 ## 显卡模式（MUX）
 
-**支持快照 diff 标定**（当前默认 `verified = false` 且混合模式已弃用）。原理不是"改某个字节"，而是用 BIOS 自己产生的两种模式快照做模板，
+**支持快照 diff 标定**（当前默认 `verified = false`）。原理不是"改某个字节"，而是用 BIOS 自己产生的两种模式快照做模板，
 切换时**只改两份快照之间已知会变的那几个字节**，其余字节一个都不碰。
+
+> 混合模式现已可用：配合 `linux-lts 6.18`、`UPEPRPL` SSDT 补丁、`jlpower-pciehp` 与 `80-nvidia-pm.rules`，拔电可实现 dGPU `D3cold`（0 W）+ 核显 `low` + ASPM `powersave`（整机 ~20 W，约 3.5 小时续航）。注意外接 DP/HDMI 仍物理接在独显上。
 
 在 `N.1.15MRO19` 实测 direct 与 hybrid 只差 2 个字节：
 
@@ -150,8 +152,7 @@ jlpower mux diff        # 确认差异位置没变
 ## 已知限制
 
 1. **MUX 必须重启**，没有热切换。
-2. **dGPU 暂进不了 D3cold**：硬件/ACPI 实际具备 `_PR3` 与 `Video Memory Off`，
-   但在 Linux 7.3 + `nvidia-open 620.73.04` 下受上游回归影响仍报 `Runtime D3 status: Not supported`，待驱动/内核修复。
+2. **dGPU `D3cold` 在 `linux-lts` 上已实测打通，主线 `7.3` 待上游修复**：混合模式下在 `linux-lts 6.18.65` + `nvidia-open-lts 620.73.04-2` + `UPEPRPL` 补丁下已稳定进入 `D3cold`（0 W），`battery`/`silent` 档位会同时把核显 DPM 设为 `low`、PCIe ASPM 设为 `powersave`（并在 `50-jlpower-resume.sh` 睡前切回 `performance` 保 `s2idle`）。主线 `linux 7.3.6` 受 NVIDIA `open-gpu-kernel-modules` Issue #1507/#1535 回归影响暂报 `Not supported`，已保留 `arch-linux.efi` 供上游修复后随时切回。
 3. **`ryzenadj -i` 读不到功耗**：Fire Range 的 PM table 版本（`0x00621202`）未被驱动识别，
    写入可能有效但读不回来 —— 所以判据全部靠"行为"而不是"读数"。
 4. **EC 通道依赖 `acpi_call`**：内核升级后要重新 `modprobe acpi_call`（DKMS 包会处理）。
@@ -172,7 +173,7 @@ jlpower mux diff        # 确认差异位置没变
 | `journalctl -u jlpowerd -f` | 服务日志 |
 
 卸载：`sudo ./install.sh --uninstall`（保留 `/etc/jlpower`）。
-- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`（33 项）。
+- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`（36 项）。
 - 独显根端口 `pciehp` 睡眠守卫：`jlpower-pciehp --scan / --status / --unbind`（由 `jlpower-pciehp.service` 在开机和睡前自动解绑）。
 - 可选 ACPI/SSDT 补丁工具：`sudo jlpower-acpi-patch status / build / install / rollback`（修补 `CPMACPV4` 声卡唤醒门控与 `UPEPRPL` `RTAC` 缺省保护）。
 
