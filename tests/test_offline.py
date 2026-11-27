@@ -778,6 +778,14 @@ class TestLinuxFixIntegration(unittest.TestCase):
                            capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_shader_cache_env_script(self) -> None:
+        script = ROOT / "etc/plasma-env/10-jlpower-shader-cache.sh"
+        r = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cmd = f'. "{script}"; printf "%s|%s|%s" "${{__GL_SHADER_DISK_CACHE:-}}" "${{__GL_SHADER_DISK_CACHE_SIZE:-}}" "${{__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-}}"'
+        out = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True)
+        self.assertEqual(out.stdout, "1|10737418240|1")
+
     def test_ac_performance_epp_floor_and_nvml_offsets(self) -> None:
         from jlpower.backends import GpuBackend
 
