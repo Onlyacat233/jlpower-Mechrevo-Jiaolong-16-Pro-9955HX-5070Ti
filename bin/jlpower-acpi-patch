@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""jlpower-acpi-patch —— Arch UKI acpi_override SSDT 补丁工具。
+
+从当前系统 /sys/firmware/acpi/tables/ 动态提取并反编译 DSDT + SSDT，
+按 OEM Table ID 精准修补以下两个固件已知问题（结构不匹配时拒绝盲改）：
+  * audio  (CPMACPV4): 睡眠唤醒早期 SMU 信箱未就绪导致的声卡电源门控死锁 / 无声
+  * d3cold (UPEPRPL ): \\_SB.ACDC.RTAC 缺失引发 AE_NOT_FOUND 中断 \\_SB.PEP._DSM
+
+用法：
+  sudo jlpower-acpi-patch status
+  sudo jlpower-acpi-patch build [--only audio|d3cold|all] [--out DIR]
+  sudo jlpower-acpi-patch install [--only audio|d3cold|all]
+  sudo jlpower-acpi-patch rollback
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ACPI_TABLES_DIR = "/sys/firmware/acpi/tables"
+OVERRIDE_DIR = "/etc/initcpio/acpi_override"
+MKINITCPIO_CONF = "/etc/mkinitcpio.conf"
+MKINITCPIO_BAK = "/etc/mkinitcpio.conf.jlpower.bak"
+
+TARGETS = {
+    "audio": ("CPMACPV4", "jlpower-cpmacpv4.aml"),
+    "d3cold": ("UPEPRPL", "jlpower-upeprpl.aml"),
+}
+
+
+def bump_definition_revision(dsl: str, expected_table_id: str | None = None) -> tuple[str, int, int]:
+    """将 DefinitionBlock 里的 OEM Revision +1。"""
+    pat = re.compile(
+        r'(DefinitionBlock\s*\(\s*"[^"]*"\s*,\s*"SSDT"\s*,\s*\d+\s*,\s*"[^"]*"\s*,\s*"([^"]*)"\s*,\s*)(0x[0-9A-Fa-f]+)(\s*\))'
+    )
+    m = pat.search(dsl)
+    if not m:
+        raise ValueError("未找到 SSDT DefinitionBlock 头部")
+    table_id = m.group(2).strip()
+    if expected_table_id and table_id != expected_table_id.strip():
+        raise ValueError(f"OEM Table ID 不匹配：期望 {expected_table_id!r}，实际 {table_id!r}")
+    old_rev = int(m.group(3), 16)
+    new_rev = old_rev + 1
+    width = max(8, len(m.group(3)) - 2)
+    new_hex = f"0x{new_rev:0{width}X}"
+    updated = dsl[:m.start(3)] + new_hex + dsl[m.end(3):]
+    return updated, old_rev, new_rev
+
+
+def patch_cpmacpv4(dsl: str) -> str:
+    """修补 CPMACPV4 (M276 声卡/ACP 共享电源门控竞态)。"""
+    out, _, _ = bump_definition_revision(dsl, "CPMACPV4")
+
+    # 1) 状态位相同时也要回读硬件寄存器 0x01241020 & 0x0F == 0，防止永久死锁
+    p1 = re.compile(
+        r'(?P<ind>[ \t]*)If\s*\(!\(M278 \^ M279\)\)\r?\n'
+        r'(?P=ind)\{\r?\n'
+        r'(?P=ind)[ \t]*M460\s*\("FEA-ASL-CpmPowerGateOn-1-End\\n",\s*Zero,\s*Zero,\s*Zero,\s*Zero,\s*Zero,\s*Zero\)\r?\n'
+        r'(?P=ind)[ \t]*Release\s*\(M27E\)\r?\n'
+        r'(?P=ind)[ \t]*Return\s*\(Zero\)\r?\n'
+        r'(?P=ind)\}'
+    )
+    m1 = list(p1.finditer(out))
+    if len(m1) != 1:
+        raise ValueError(f"CPMACPV4 M276 分支 1 匹配数={len(m1)}（期望 1），拒绝盲改")
+    ind1 = m1[0].group("ind")
+    rep1 = (
+        f"{ind1}If (!(M278 ^ M279))\n"
+        f"{ind1}{{\n"
+        f"{ind1}    Local2 = M249 (Zero, Zero, Zero, 0x01241020)\n"
+        f"{ind1}    Local2 &= 0x0F\n"
+        f"{ind1}    If ((Local2 == Zero))\n"
+        f"{ind1}    {{\n"
+        f"{ind1}        M460 (\"FEA-ASL-CpmPowerGateOn-1-End\\n\", Zero, Zero, Zero, Zero, Zero, Zero)\n"
+        f"{ind1}        Release (M27E)\n"
+        f"{ind1}        Return (Zero)\n"
+        f"{ind1}    }}\n"
+        f"\n"
+        f"{ind1}    M460 (\"FEA-ASL-CpmPowerGateOn-1-RETRY(gate still off)\\n\", Zero, Zero, Zero, Zero, Zero, Zero)\n"
+        f"{ind1}}}"
+    )
+    out = out[:m1[0].start()] + rep1 + out[m1[0].end():]
+
+    # 2) M27A == One 分支改为最多 50 次重试 + 0x01241020 回读 + 0x0124101C 兜底
+    p2 = re.compile(
+        r'(?P<ind>[ \t]*)If\s*\(\(M27A == One\)\)\r?\n'
+        r'(?P=ind)\{\r?\n'
+        r'(?P=ind)[ \t]*Local0 = M017 \(Zero, 0x08, One, 0x19, Zero, 0x08\)\r?\n'
+        r'(?P=ind)[ \t]*Local1 = M019 \(Local0, Zero, 0x05, Zero\)\r?\n'
+        r'(?P=ind)[ \t]*If\s*\(\(\(Local0 != Zero\) && \(Local0 != 0xFF\)\)\)\r?\n'
+        r'(?P=ind)[ \t]*\{\r?\n'
+        r'(?P=ind)[ \t]*If\s*\(\(Local1 != 0xFFFFFFFF\)\)\r?\n'
+        r'(?P=ind)[ \t]*\{\r?\n'
+        r'(?P=ind)[ \t]*M27D \(\)\r?\n'
+        r'(?P=ind)[ \t]*\}\r?\n'
+        r'(?P=ind)[ \t]*\}\r?\n'
+        r'(?P=ind)\}'
+    )
+    m2 = list(p2.finditer(out))
+    if len(m2) != 1:
+        raise ValueError(f"CPMACPV4 M27A 分支 2 匹配数={len(m2)}（期望 1），拒绝盲改")
+    ind2 = m2[0].group("ind")
+    rep2 = (
+        f"{ind2}If ((M27A == One))\n"
+        f"{ind2}{{\n"
+        f"{ind2}    Local5 = 0x32\n"
+        f"{ind2}    While ((Local5 != Zero))\n"
+        f"{ind2}    {{\n"
+        f"{ind2}        Local0 = M017 (Zero, 0x08, One, 0x19, Zero, 0x08)\n"
+        f"{ind2}        Local1 = M019 (Local0, Zero, 0x05, Zero)\n"
+        f"{ind2}        If (((Local0 != Zero) && (Local0 != 0xFF)))\n"
+        f"{ind2}        {{\n"
+        f"{ind2}            If ((Local1 != 0xFFFFFFFF))\n"
+        f"{ind2}            {{\n"
+        f"{ind2}                M27D ()\n"
+        f"{ind2}            }}\n"
+        f"{ind2}        }}\n"
+        f"\n"
+        f"{ind2}        Local2 = M249 (Zero, Zero, Zero, 0x01241020)\n"
+        f"{ind2}        Local2 &= 0x0F\n"
+        f"{ind2}        If ((Local2 == Zero))\n"
+        f"{ind2}        {{\n"
+        f"{ind2}            Break\n"
+        f"{ind2}        }}\n"
+        f"\n"
+        f"{ind2}        M250 (Zero, Zero, Zero, 0x0124101C, One)\n"
+        f"{ind2}        Local5--\n"
+        f"{ind2}        Sleep (0x0A)\n"
+        f"{ind2}    }}\n"
+        f"\n"
+        f"{ind2}    If ((Local5 == Zero))\n"
+        f"{ind2}    {{\n"
+        f"{ind2}        M460 (\"FEA-ASL-CpmPowerGateOn-RETRY-FAILED\\n\", Zero, Zero, Zero, Zero, Zero, Zero)\n"
+        f"{ind2}    }}\n"
+        f"{ind2}}}"
+    )
+    out = out[:m2[0].start()] + rep2 + out[m2[0].end():]
+    return out
+
+
+def patch_upeprpl(dsl: str) -> str:
+    """修补 UPEPRPL (Case 0x04 为 \\_SB.ACDC.RTAC 增加 CondRefOf 保护)。"""
+    out, _, _ = bump_definition_revision(dsl, "UPEPRPL")
+
+    pat = re.compile(
+        r'(?P<ind>[ \t]*)If\s*\(\(\\_SB\.ACDC\.RTAC == 0x20\)\)\r?\n'
+        r'(?P=ind)\{\r?\n'
+        r'(?P=ind)[ \t]*\\_SB\.PCI0\.SBRG\.EC0\.EYER = \\_SB\.ACDC\.YARR(?:\s*/\*[^*]*\*/)?\r?\n'
+        r'(?P=ind)[ \t]*\\_SB\.PCI0\.SBRG\.EC0\.EMON = \\_SB\.ACDC\.MONR(?:\s*/\*[^*]*\*/)?\r?\n'
+        r'(?P=ind)\}\r?\n'
+        r'(?P=ind)Else\r?\n'
+        r'(?P=ind)\{\r?\n'
+        r'(?P=ind)[ \t]*\\_SB\.PCI0\.SBRG\.EC0\.EYER = Zero\r?\n'
+        r'(?P=ind)[ \t]*\\_SB\.PCI0\.SBRG\.EC0\.EMON = Zero\r?\n'
+        r'(?P=ind)\}'
+    )
+    matches = list(pat.finditer(out))
+    if len(matches) != 1:
+        raise ValueError(f"UPEPRPL RTAC 分支匹配数={len(matches)}（期望 1），拒绝盲改")
+    ind = matches[0].group("ind")
+    rep = (
+        f"{ind}If (CondRefOf (\\_SB.ACDC.RTAC))\n"
+        f"{ind}{{\n"
+        f"{ind}    If ((\\_SB.ACDC.RTAC == 0x20))\n"
+        f"{ind}    {{\n"
+        f"{ind}        \\_SB.PCI0.SBRG.EC0.EYER = \\_SB.ACDC.YARR\n"
+        f"{ind}        \\_SB.PCI0.SBRG.EC0.EMON = \\_SB.ACDC.MONR\n"
+        f"{ind}    }}\n"
+        f"{ind}    Else\n"
+        f"{ind}    {{\n"
+        f"{ind}        \\_SB.PCI0.SBRG.EC0.EYER = Zero\n"
+        f"{ind}        \\_SB.PCI0.SBRG.EC0.EMON = Zero\n"
+        f"{ind}    }}\n"
+        f"{ind}}}\n"
+        f"{ind}Else\n"
+        f"{ind}{{\n"
+        f"{ind}    \\_SB.PCI0.SBRG.EC0.EYER = Zero\n"
+        f"{ind}    \\_SB.PCI0.SBRG.EC0.EMON = Zero\n"
+        f"{ind}}}"
+    )
+    return out[:matches[0].start()] + rep + out[matches[0].end():]
+
+
+def ensure_mkinitcpio_hook(conf_text: str, enable: bool) -> tuple[str, bool]:
+    """在 mkinitcpio.conf 的 HOOKS=(...) 中加入或移除 acpi_override。"""
+    pat = re.compile(r'^([ \t]*HOOKS=\()([^)]*)(\))', re.MULTILINE)
+    m = pat.search(conf_text)
+    if not m:
+        raise ValueError("mkinitcpio.conf 中未找到 HOOKS=(...) 行")
+    tokens = m.group(2).split()
+    has = "acpi_override" in tokens
+    if enable:
+        if has:
+            return conf_text, False
+        if "microcode" in tokens:
+            idx = tokens.index("microcode") + 1
+        elif "systemd" in tokens:
+            idx = tokens.index("systemd") + 1
+        elif "base" in tokens:
+            idx = tokens.index("base") + 1
+        else:
+            idx = 0
+        tokens.insert(idx, "acpi_override")
+    else:
+        if not has:
+            return conf_text, False
+        tokens = [t for t in tokens if t != "acpi_override"]
+    new_line = f"{m.group(1)}{' '.join(tokens)}{m.group(3)}"
+    return conf_text[:m.start()] + new_line + conf_text[m.end():], True
+
+
+def _oem_table_id(bin_path: Path) -> str:
+    raw = bin_path.read_bytes()
+    if len(raw) < 24:
+        return ""
+    return raw[16:24].decode("ascii", errors="ignore").strip()
+
+
+def _selected_keys(only: str) -> list[str]:
+    return ["audio", "d3cold"] if only == "all" else [only]
+
+
+def build_patches(only: str, out_dir: Path) -> list[tuple[str, Path]]:
+    if not shutil.which("iasl"):
+        raise RuntimeError("未找到 iasl（请先安装 acpica: sudo pacman -S acpica）")
+    tables_dir = Path(ACPI_TABLES_DIR)
+    dsdt = tables_dir / "DSDT"
+    if not dsdt.exists():
+        raise RuntimeError(f"找不到 {dsdt}（需要 root 权限读取 ACPI 表）")
+
+    keys = _selected_keys(only)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    built: list[tuple[str, Path]] = []
+
+    with tempfile.TemporaryDirectory(prefix="jlp-acpi-") as tmp:
+        tmp_path = Path(tmp)
+        shutil.copy2(dsdt, tmp_path / "DSDT")
+        ssdt_files = sorted(tables_dir.glob("SSDT*"))
+        for p in ssdt_files:
+            shutil.copy2(p, tmp_path / p.name)
+        ssdt_names = [p.name for p in ssdt_files]
+
+        for key in keys:
+            oem_id, out_name = TARGETS[key]
+            matches = [n for n in ssdt_names if _oem_table_id(tmp_path / n) == oem_id]
+            if not matches:
+                raise RuntimeError(f"未在 {ACPI_TABLES_DIR} 找到 OEM Table ID={oem_id!r} 的 SSDT")
+            target = matches[0]
+            others = ["DSDT"] + [n for n in ssdt_names if n != target]
+            r_dis = subprocess.run(
+                ["iasl", "-e", *others, "-d", target],
+                cwd=tmp_path, capture_output=True, text=True, check=False,
+            )
+            dsl_path = tmp_path / f"{target}.dsl"
+            if r_dis.returncode != 0 or not dsl_path.exists():
+                raise RuntimeError(f"反编译 {target} ({oem_id}) 失败:\n{r_dis.stderr}")
+
+            orig_dsl = dsl_path.read_text(encoding="utf-8", errors="replace")
+            patched_dsl = patch_cpmacpv4(orig_dsl) if key == "audio" else patch_upeprpl(orig_dsl)
+
+            diff_lines = list(difflib.unified_diff(
+                orig_dsl.splitlines(keepends=True),
+                patched_dsl.splitlines(keepends=True),
+                fromfile=f"{target} ({oem_id}) 原表",
+                tofile=f"{target} ({oem_id}) 修补后",
+                n=3,
+            ))
+            print("".join(diff_lines))
+
+            dsl_path.write_text(patched_dsl, encoding="utf-8")
+            r_cmp = subprocess.run(
+                ["iasl", "-tc", dsl_path.name],
+                cwd=tmp_path, capture_output=True, text=True, check=False,
+            )
+            aml_path = tmp_path / f"{target}.aml"
+            if r_cmp.returncode != 0 or not aml_path.exists():
+                raise RuntimeError(f"iasl 编译 {target} 失败:\n{r_cmp.stdout}\n{r_cmp.stderr}")
+            print(f"✓ {oem_id} ({target}) 编译通过，大小 {aml_path.stat().st_size} B")
+
+            dest = out_dir / out_name
+            shutil.copy2(aml_path, dest)
+            built.append((key, dest))
+    return built
+
+
+def cmd_status() -> int:
+    print(f"iasl:         {shutil.which('iasl') or '未安装'}")
+    conf = Path(MKINITCPIO_CONF)
+    if conf.exists():
+        txt = conf.read_text(encoding="utf-8", errors="replace")
+        has_hook = "acpi_override" in txt
+        print(f"mkinitcpio:   acpi_override={'已启用' if has_hook else '未启用'}")
+    ov = Path(OVERRIDE_DIR)
+    amls = sorted(ov.glob("*.aml")) if ov.is_dir() else []
+    print(f"override 目录: {len(amls)} 个 .aml ({', '.join(a.name for a in amls) or '无'})")
+    r = subprocess.run(["dmesg"], capture_output=True, text=True, check=False)
+    upgrades = [ln for ln in r.stdout.splitlines() if "Table Upgrade" in ln]
+    print(f"内核 Table Upgrade: {len(upgrades)} 条")
+    for ln in upgrades:
+        print(f"  {ln}")
+    return 0
+
+
+def cmd_install(only: str) -> int:
+    if os.geteuid() != 0:
+        print("需要 root 权限：sudo jlpower-acpi-patch install", file=sys.stderr)
+        return 1
+    ov = Path(OVERRIDE_DIR)
+    ov.mkdir(parents=True, exist_ok=True)
+    built = build_patches(only, ov)
+    for _k, p in built:
+        os.chmod(p, 0o644)
+
+    conf = Path(MKINITCPIO_CONF)
+    orig = conf.read_text(encoding="utf-8")
+    updated, changed = ensure_mkinitcpio_hook(orig, True)
+    if changed:
+        bak = Path(MKINITCPIO_BAK)
+        if not bak.exists():
+            shutil.copy2(conf, bak)
+        conf.write_text(updated, encoding="utf-8")
+        print(f"✓ 已在 {MKINITCPIO_CONF} 添加 acpi_override hook（备份在 {MKINITCPIO_BAK}）")
+
+    print("正在执行 mkinitcpio -P 重建 UKI...")
+    r = subprocess.run(["mkinitcpio", "-P"], check=False)
+    return r.returncode
+
+
+def cmd_rollback() -> int:
+    if os.geteuid() != 0:
+        print("需要 root 权限：sudo jlpower-acpi-patch rollback", file=sys.stderr)
+        return 1
+    ov = Path(OVERRIDE_DIR)
+    removed = []
+    for _oem, fname in TARGETS.values():
+        p = ov / fname
+        if p.exists():
+            p.unlink()
+            removed.append(fname)
+    print(f"已移除: {', '.join(removed) if removed else '无 jlpower 补丁'}")
+
+    remaining = list(ov.glob("*.aml")) if ov.is_dir() else []
+    conf = Path(MKINITCPIO_CONF)
+    if not remaining and conf.exists():
+        updated, changed = ensure_mkinitcpio_hook(conf.read_text(encoding="utf-8"), False)
+        if changed:
+            conf.write_text(updated, encoding="utf-8")
+            print(f"✓ 已从 {MKINITCPIO_CONF} 移除 acpi_override hook")
+
+    print("正在执行 mkinitcpio -P 重建 UKI...")
+    r = subprocess.run(["mkinitcpio", "-P"], check=False)
+    return r.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="jlpower-acpi-patch", description="Arch UKI acpi_override SSDT 补丁工具")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="查看当前 acpi_override 与内核加载状态")
+
+    p_b = sub.add_parser("build", help="反编译、打补丁、输出 diff 并编译校验（不改系统）")
+    p_b.add_argument("--only", choices=("audio", "d3cold", "all"), default="all")
+    p_b.add_argument("--out", default="/tmp/jlpower-acpi-preview")
+
+    p_i = sub.add_parser("install", help="构建并安装 .aml 到 /etc/initcpio/acpi_override 并重建 UKI")
+    p_i.add_argument("--only", choices=("audio", "d3cold", "all"), default="all")
+
+    sub.add_parser("rollback", help="移除补丁与 hook 并重建 UKI")
+
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "status":
+            return cmd_status()
+        if args.cmd == "build":
+            if os.geteuid() != 0:
+                print("读取 /sys/firmware/acpi/tables 需要 root：sudo jlpower-acpi-patch build", file=sys.stderr)
+                return 1
+            build_patches(args.only, Path(args.out))
+            return 0
+        if args.cmd == "install":
+            return cmd_install(args.only)
+        if args.cmd == "rollback":
+            return cmd_rollback()
+    except Exception as exc:  # noqa: BLE001
+        print(f"✗ 失败：{exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
