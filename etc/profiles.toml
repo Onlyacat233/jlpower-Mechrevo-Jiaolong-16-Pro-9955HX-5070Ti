@@ -40,19 +40,20 @@ vm_dirty_writeback = 500
 
 [profiles.ai]
 label = "AI / 渲染"
-desc  = "dGPU 吃满，CPU 让出功耗预算，避免两边抢电。"
+desc  = "dGPU V/F 曲线降压超频（+375/+1500, 上限 3050MHz），CPU 降功耗让出热/电预算。"
 ec_perf       = "beast"
 ec_quiet      = 0
 cpu_epp       = "balance_performance"
 cpu_epp_floor = true
 cpu_boost     = 1
 cpu_max_mhz   = 0
-cpu_ppt       = { stapm = 65, fast = 75, slow = 75, tctl = 92 }
+cpu_ppt       = { stapm = 45, fast = 55, slow = 50, tctl = 90 }
 dgpu_powerd   = true
 ctgp_offset   = 10
-dgpu_core_offset = 300
+dgpu_core_offset = 375
+dgpu_core_max    = 3050
 dgpu_mem_offset  = 1500
-dgpu_mem_min     = 14001
+dgpu_lock_in_hybrid = true
 mux           = "direct"
 cpu_co        = -35   # 本机实测：-35 完整精测通过
 refresh_hz    = 300

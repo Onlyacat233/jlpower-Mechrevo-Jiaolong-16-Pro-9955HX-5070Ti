@@ -862,6 +862,64 @@ class TestLinuxFixIntegration(unittest.TestCase):
         self.assertEqual(state, {"core": 400, "mem": -500})
         self.assertIn("已夹紧", st_clamp.detail)
 
+        # _lock_gpu(3050, None, mem_min=14001) runs both -lgc 180,3050 and -lmc 14001,17000
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                eng = Engine(load_config(ROOT / "etc"))
+                calls = []
+                ok_proc = subprocess.CompletedProcess(["nvidia-smi"], 0, "2400, 14751, 130.0\n", "")
+                with patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
+                     patch.object(Engine, "_nvsmi", side_effect=lambda *a: (calls.append(a) or ok_proc)):
+                    st_both = eng._lock_gpu(3050, None, mem_min=14001)
+                self.assertTrue(st_both.ok)
+                self.assertIn(("-lgc", "180,3050"), calls)
+                self.assertIn(("-lmc", "14001,17000"), calls)
+
+        # hybrid mode: ai locks when AC online, skips when AC offline; office unlocks only when AC online & D0
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                eng = Engine(load_config(ROOT / "etc"))
+                with patch.object(eng.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")), \
+                     patch.object(eng.cpu, "set_epp", return_value=Step("E", True, "ok")), \
+                     patch.object(eng.cpu, "set_boost", return_value=Step("B", True, "ok")), \
+                     patch.object(eng.cpu, "set_max_mhz", return_value=Step("M", True, "ok")), \
+                     patch.object(eng.cpu, "apply_ppt", return_value=Step("P", True, "ok")), \
+                     patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")), \
+                     patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
+                     patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
+                     patch.object(eng.gpu, "set_clock_offsets", return_value=Step("O", True, "ok")), \
+                     patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")), \
+                     patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
+                     patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
+                     patch.object(eng, "_lock_gpu", return_value=Step("L", True, "ok")) as m_lock, \
+                     patch.object(eng, "_unlock_gpu", return_value=Step("U", True, "ok")) as m_unlock, \
+                     patch.object(eng.detect, "mux_actual", return_value="hybrid"):
+                    with patch.object(eng.detect, "ac_online", return_value=True):
+                        eng.apply("ai")
+                    m_lock.assert_called_once_with(3050, None, None)
+
+                    m_lock.reset_mock()
+                    with patch.object(eng.detect, "ac_online", return_value=False):
+                        eng.apply("ai")
+                    m_lock.assert_not_called()
+
+                    with patch.object(eng.detect, "ac_online", return_value=True), \
+                         patch.object(GpuBackend, "power_state", return_value="D0"):
+                        eng.apply("office")
+                    m_unlock.assert_called_once()
+
+                    m_unlock.reset_mock()
+                    with patch.object(eng.detect, "ac_online", return_value=True), \
+                         patch.object(GpuBackend, "power_state", return_value="D3cold"):
+                        eng.apply("office")
+                    m_unlock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
