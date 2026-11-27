@@ -115,7 +115,7 @@ if [ "$UNINSTALL" = 1 ]; then
   run rm -f "$PREFIX_BIN/jlpower" "$PREFIX_BIN/jlpowerd" "$PREFIX_BIN/jlpower-probe" \
     "$PREFIX_BIN/jlpower-tune" "$PREFIX_BIN/jlpower-user" "$PREFIX_BIN/jlpower-powerstat" \
     "$PREFIX_BIN/jlpower-top" "$PREFIX_BIN/jlpower-rescue" "$PREFIX_BIN/jlpower-kwin-reset" \
-    "$PREFIX_BIN/jlpower-pciehp"
+    "$PREFIX_BIN/jlpower-pciehp" "$PREFIX_BIN/jlpower-acpi-patch"
   run rm -f /usr/lib/systemd/system-sleep/50-jlpower-resume.sh
   run rm -f /etc/udev/rules.d/61-jlpower-autosuspend.rules
   run rm -f /etc/sysctl.d/99-jlpower-power.conf
@@ -237,7 +237,7 @@ run find "$PREFIX_LIB" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null
 run install -m 755 "$SRC/bin/jlpower" "$SRC/bin/jlpowerd" "$SRC/bin/jlpower-probe" \
     "$SRC/bin/jlpower-tune" "$SRC/bin/jlpower-user" "$SRC/bin/jlpower-powerstat" \
     "$SRC/bin/jlpower-top" "$SRC/bin/jlpower-rescue" \
-    "$SRC/bin/jlpower-kwin-reset" "$SRC/bin/jlpower-pciehp" "$PREFIX_BIN/"
+    "$SRC/bin/jlpower-kwin-reset" "$SRC/bin/jlpower-pciehp" "$SRC/bin/jlpower-acpi-patch" "$PREFIX_BIN/"
 # cp -r 会保留源文件模式；仓库里可能是 600，会让普通用户读不到库
 run chmod -R a+rX "$PREFIX_LIB"
 run rm -rf "$PREFIX_LIB/tray"
