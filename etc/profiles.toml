@@ -25,13 +25,14 @@ cpu_epp       = "performance"
 cpu_epp_floor = true
 cpu_boost     = 1
 cpu_max_mhz   = 0
-cpu_ppt       = { stapm = 95, fast = 115, slow = 105, tctl = 93 }
+cpu_ppt       = { stapm = 125, fast = 145, slow = 135, tctl = 94 }
 dgpu_powerd   = true
 ctgp_offset   = 0
-dgpu_core_offset = 180
-dgpu_mem_offset  = 500
+dgpu_core_offset = 300
+dgpu_mem_offset  = 1500
+dgpu_mem_min     = 14001
 mux           = "direct"
-cpu_co        = -30   # 本机实测：-35 完整精测通过，重载留 5 档余量
+cpu_co        = -35   # 本机实测：双 CCD 125/145/135W + 32 线程 -35 稳定通过
 refresh_hz    = 300
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"
@@ -49,10 +50,11 @@ cpu_max_mhz   = 0
 cpu_ppt       = { stapm = 65, fast = 75, slow = 75, tctl = 92 }
 dgpu_powerd   = true
 ctgp_offset   = 10
-dgpu_core_offset = 180
-dgpu_mem_offset  = 500
+dgpu_core_offset = 300
+dgpu_mem_offset  = 1500
+dgpu_mem_min     = 14001
 mux           = "direct"
-cpu_co        = -30   # 本机实测：-35 完整精测通过，重载留 5 档余量
+cpu_co        = -35   # 本机实测：-35 完整精测通过
 refresh_hz    = 300
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"

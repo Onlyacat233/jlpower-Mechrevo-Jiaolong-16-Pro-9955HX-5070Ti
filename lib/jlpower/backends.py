@@ -754,8 +754,8 @@ class GpuBackend:
         import ctypes
 
         core_req, mem_req = int(core_mhz), int(mem_mhz)
-        core = clamp(core_req, -300, 300)
-        mem = clamp(mem_req, -500, 1500)
+        core = clamp(core_req, -400, 400)
+        mem = clamp(mem_req, -500, 2000)
         label = f"GPU.偏移({core:+d}/{mem:+d}MHz)"
 
         if core == 0 and mem == 0 and GpuBackend.power_state() in ("D3hot", "D3cold"):

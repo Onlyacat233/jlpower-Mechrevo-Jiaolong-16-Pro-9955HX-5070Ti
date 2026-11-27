@@ -743,7 +743,7 @@ class TestLinuxFixIntegration(unittest.TestCase):
 
                     with patch.object(eng.detect, "mux_actual", return_value="direct"):
                         eng.apply("battery")
-                    m_lock.assert_called_once_with(1200, 810)
+                    m_lock.assert_called_once_with(1200, 810, None)
 
     def test_set_igpu_dpm_states(self) -> None:
         from jlpower.engine import ASPM_POLICIES, IGPU_DPM_LEVELS
@@ -810,8 +810,27 @@ class TestLinuxFixIntegration(unittest.TestCase):
                      patch.object(eng.detect, "mux_actual", return_value="direct"):
                     eng.apply("game")
                     eng.apply("office")
-                self.assertEqual(m_off.call_args_list[0].args, (180, 500))
+                self.assertEqual(m_off.call_args_list[0].args, (300, 1500))
                 self.assertEqual(m_off.call_args_list[1].args, (0, 0))
+
+        # _lock_gpu(None, None, mem_min=14001) runs -rgc and -lmc 14001,17000
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                eng = Engine(load_config(ROOT / "etc"))
+                calls = []
+                ok_proc = subprocess.CompletedProcess(["nvidia-smi"], 0, "2400, 14001, 120.0\n", "")
+                def fake_nvsmi(*args):
+                    calls.append(args)
+                    return ok_proc
+                with patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
+                     patch.object(Engine, "_nvsmi", side_effect=fake_nvsmi):
+                    st_min = eng._lock_gpu(None, None, mem_min=14001)
+                self.assertTrue(st_min.ok)
+                self.assertIn(("-rgc",), calls)
+                self.assertIn(("-lmc", "14001,17000"), calls)
 
         with patch.object(GpuBackend, "power_state", return_value="D3cold"), \
              patch("ctypes.CDLL") as m_cdll:
@@ -832,7 +851,7 @@ class TestLinuxFixIntegration(unittest.TestCase):
              patch("ctypes.CDLL", return_value=fake_nvml):
             st_clamp = GpuBackend.set_clock_offsets(999, -999)
         self.assertTrue(st_clamp.ok)
-        self.assertEqual(state, {"core": 300, "mem": -500})
+        self.assertEqual(state, {"core": 400, "mem": -500})
         self.assertIn("已夹紧", st_clamp.detail)
 
 

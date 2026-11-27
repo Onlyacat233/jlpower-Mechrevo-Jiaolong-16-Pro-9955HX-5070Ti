@@ -121,12 +121,20 @@ class Engine:
         current = self.detect.mux_actual()
         core_max = prof.get("dgpu_core_max")
         mem_max = prof.get("dgpu_mem_max")
+        mem_min = prof.get("dgpu_mem_min")
         if current == "hybrid":
             steps.append(Step("GPU.锁频", True,
                               "混合模式下交由 RTD3/D3cold 休眠，跳过 nvidia-smi", skipped=True))
-        elif core_max or mem_max:
-            do(f"GPU.锁频 core≤{core_max or 'auto'} mem≤{mem_max or 'auto'}",
-               lambda: self._lock_gpu(core_max, mem_max))
+        elif core_max or mem_max or mem_min:
+            parts = []
+            if core_max:
+                parts.append(f"core≤{core_max}")
+            if mem_min and not mem_max:
+                parts.append(f"mem≥{mem_min}")
+            elif mem_max:
+                parts.append(f"mem≤{mem_max}")
+            do("GPU.锁频 " + " ".join(parts),
+               lambda: self._lock_gpu(core_max, mem_max, mem_min))
         else:
             # 无锁频配置的档位（插电场景）一律解除锁频
             do("GPU.解除锁频", self._unlock_gpu)
@@ -322,7 +330,7 @@ class Engine:
             return Step("VM.回写策略", True, "无可用 sysctl 节点，跳过", skipped=True)
         return Step("VM.回写策略", True, " ".join(parts))
 
-    def _lock_gpu(self, core_max, mem_max) -> Step:
+    def _lock_gpu(self, core_max, mem_max, mem_min=None) -> Step:
         if not shutil.which("nvidia-smi"):
             return Step("GPU.锁频", True, "无 nvidia-smi", skipped=True)
         errs = []
@@ -331,9 +339,14 @@ class Engine:
             r1 = self._nvsmi("-lgc", f"{lo_core},{int(core_max)}")
             if r1 is None or r1.returncode != 0:
                 errs.append((r1.stderr or r1.stdout or "lgc 失败").strip() if r1 else "lgc 超时")
-        if mem_max:
-            lo_mem = min(405, int(mem_max))
-            r2 = self._nvsmi("-lmc", f"{lo_mem},{int(mem_max)}")
+        else:
+            r1 = self._nvsmi("-rgc")
+            if r1 is None or r1.returncode != 0:
+                errs.append((r1.stderr or r1.stdout or "rgc 失败").strip() if r1 else "rgc 超时")
+        if mem_max or mem_min:
+            lo_mem = int(mem_min) if mem_min else min(405, int(mem_max))
+            hi_mem = int(mem_max) if mem_max else max(17000, lo_mem)
+            r2 = self._nvsmi("-lmc", f"{lo_mem},{hi_mem}")
             if r2 is None or r2.returncode != 0:
                 errs.append((r2.stderr or r2.stdout or "lmc 失败").strip() if r2 else "lmc 超时")
         if errs:
