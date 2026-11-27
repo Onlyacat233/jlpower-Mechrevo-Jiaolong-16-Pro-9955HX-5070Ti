@@ -98,11 +98,14 @@ class Engine:
             laptop_m = int(prof["vm_laptop_mode"]) if "vm_laptop_mode" in prof else None
             do("VM.回写策略", lambda: self._set_vm_tuning(dirty_cs, laptop_m))
 
-        # 3.5) 显示刷新率（按档位；没配就不动）
-        # GPU 频率策略：拔电时压显存频率能省 20W+（9001→810MHz）
+        # 3.5) 显示刷新率与 GPU 锁频（混合模式下不调 nvidia-smi，避免把独显从 D3cold 唤醒）
+        current = self.detect.mux_actual()
         core_max = prof.get("dgpu_core_max")
         mem_max = prof.get("dgpu_mem_max")
-        if core_max or mem_max:
+        if current == "hybrid":
+            steps.append(Step("GPU.锁频", True,
+                              "混合模式下交由 RTD3/D3cold 休眠，跳过 nvidia-smi", skipped=True))
+        elif core_max or mem_max:
             do(f"GPU.锁频 core≤{core_max or 'auto'} mem≤{mem_max or 'auto'}",
                lambda: self._lock_gpu(core_max, mem_max))
         else:
@@ -116,7 +119,6 @@ class Engine:
 
         # 4) MUX：只算意图，不在这里写（要重启，必须经用户确认）
         want = prof.get("mux")
-        current = self.detect.mux_actual()
         mux_pending = ""
         if want in ("direct", "hybrid") and want != current:
             mux_pending = want
@@ -150,6 +152,8 @@ class Engine:
     # ------------------------------------------------------------- restore --
     def restore(self) -> dict[str, Any]:
         """回到出厂风格的安全状态（不改 MUX）。"""
+        skip_unlock = (self.detect.mux_actual() == "hybrid"
+                       and GpuBackend.power_state() in ("D3hot", "D3cold"))
         steps = [
             self.ec.set_quiet_boost(0),
             self.ec.set_perf_mode("balanced", force=True),
@@ -160,7 +164,8 @@ class Engine:
             self.cpu.apply_co(0),
             self.gpu.set_powerd(False),
             self.gpu.set_ctgp(0),
-            self._unlock_gpu(),
+            (Step("GPU.解除锁频", True, "混合模式独显休眠中，跳过 nvidia-smi", skipped=True)
+             if skip_unlock else self._unlock_gpu()),
             self._set_vm_tuning(500, 0),
         ]
         ok = all(s.ok or s.skipped for s in steps)

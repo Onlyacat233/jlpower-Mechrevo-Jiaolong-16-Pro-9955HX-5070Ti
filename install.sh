@@ -117,7 +117,7 @@ if [ "$UNINSTALL" = 1 ]; then
     "$PREFIX_BIN/jlpower-top" "$PREFIX_BIN/jlpower-rescue" "$PREFIX_BIN/jlpower-kwin-reset" \
     "$PREFIX_BIN/jlpower-pciehp" "$PREFIX_BIN/jlpower-acpi-patch"
   run rm -f /usr/lib/systemd/system-sleep/50-jlpower-resume.sh
-  run rm -f /etc/udev/rules.d/61-jlpower-autosuspend.rules
+  run rm -f /etc/udev/rules.d/61-jlpower-autosuspend.rules /etc/udev/rules.d/80-nvidia-pm.rules
   run rm -f /etc/sysctl.d/99-jlpower-power.conf
   run udevadm control --reload-rules 2>/dev/null || true
   run sysctl --system 2>/dev/null || true
@@ -264,6 +264,10 @@ fi
 say "安装系统级节能配置（udev / sysctl）"
 if [ -f "$SRC/etc/udev/61-jlpower-autosuspend.rules" ]; then
   run install -m 644 "$SRC/etc/udev/61-jlpower-autosuspend.rules" /etc/udev/rules.d/
+  run udevadm control --reload-rules 2>/dev/null || true
+fi
+if [ -f "$SRC/etc/udev/80-nvidia-pm.rules" ]; then
+  run install -m 644 "$SRC/etc/udev/80-nvidia-pm.rules" /etc/udev/rules.d/
   run udevadm control --reload-rules 2>/dev/null || true
 fi
 if [ -f "$SRC/etc/sysctl/99-jlpower-power.conf" ]; then

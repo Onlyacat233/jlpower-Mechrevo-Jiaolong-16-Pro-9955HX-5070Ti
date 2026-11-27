@@ -712,6 +712,32 @@ class TestLinuxFixIntegration(unittest.TestCase):
         self.assertTrue(changed2)
         self.assertEqual(conf_off, conf)
 
+    def test_hybrid_mode_skips_nvidia_smi_clock_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                eng = Engine(load_config(ROOT / "etc"))
+                with patch.object(eng.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")), \
+                     patch.object(eng.cpu, "set_epp", return_value=Step("E", True, "ok")), \
+                     patch.object(eng.cpu, "set_boost", return_value=Step("B", True, "ok")), \
+                     patch.object(eng.cpu, "set_max_mhz", return_value=Step("M", True, "ok")), \
+                     patch.object(eng.cpu, "apply_ppt", return_value=Step("P", True, "ok")), \
+                     patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")), \
+                     patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
+                     patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
+                     patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
+                     patch.object(eng, "_lock_gpu", return_value=Step("L", True, "ok")) as m_lock:
+                    with patch.object(eng.detect, "mux_actual", return_value="hybrid"):
+                        res_h = eng.apply("battery")
+                    m_lock.assert_not_called()
+                    self.assertTrue(any(s["name"] == "GPU.锁频" and s["skipped"] for s in res_h["steps"]))
+
+                    with patch.object(eng.detect, "mux_actual", return_value="direct"):
+                        eng.apply("battery")
+                    m_lock.assert_called_once_with(1200, 810)
+
 
 if __name__ == "__main__":
     unittest.main()
