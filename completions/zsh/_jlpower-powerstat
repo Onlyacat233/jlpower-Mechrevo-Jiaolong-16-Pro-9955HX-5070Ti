@@ -1,0 +1,30 @@
+#compdef jlpower-powerstat
+# jlpower-powerstat —— 分源功耗统计（jlpower 自动生成）
+
+_jlpower_powerstat() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+    '--seconds[采样时长秒数]' \
+    '--interval[采样间隔秒数]' \
+    '--platform[插电估算的平台开销 W]' \
+    '--calibrate[在电池供电下实测并写入平台开销]' \
+    '--json[输出 JSON]' \
+    '--save[存到历史文件]' \
+    '--live[逐行打印]' \
+    '--quiet[不显示采样进度]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+
+        )
+        _describe -t commands "jlpower-powerstat" subcmds
+        ;;
+    esac
+}
+
+_jlpower_powerstat "$@"

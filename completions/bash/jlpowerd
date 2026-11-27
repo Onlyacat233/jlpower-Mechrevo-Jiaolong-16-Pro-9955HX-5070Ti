@@ -1,0 +1,15 @@
+# jlpowerd —— 功耗守护进程（systemd 调用）（jlpower 自动生成）
+_jlpowerd() {
+    local cur prev words cword
+    _init_completion || return
+    local subs=""
+    local opts="--etc"
+    if [[ $cword -le 1 ]]; then
+        COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
+        return
+    fi
+    case "${words[1]}" in
+        *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
+    esac
+}
+complete -F _jlpowerd jlpowerd

@@ -1,0 +1,24 @@
+#compdef jlpower-probe
+# jlpower-probe —— 能力探测（只读）（jlpower 自动生成）
+
+_jlpower_probe() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+    '--json[输出 JSON]' \
+    '--write-test[写测试：safe|real]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+
+        )
+        _describe -t commands "jlpower-probe" subcmds
+        ;;
+    esac
+}
+
+_jlpower_probe "$@"

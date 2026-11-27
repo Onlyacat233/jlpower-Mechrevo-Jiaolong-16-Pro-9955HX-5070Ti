@@ -1,0 +1,22 @@
+#compdef jlpower-user
+# jlpower-user —— 会话总线转发器（自启动）（jlpower 自动生成）
+
+_jlpower_user() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+
+        )
+        _describe -t commands "jlpower-user" subcmds
+        ;;
+    esac
+}
+
+_jlpower_user "$@"

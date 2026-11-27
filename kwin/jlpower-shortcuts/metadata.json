@@ -1,0 +1,13 @@
+{
+  "KPackageStructure": "KWin/Script",
+  "KPlugin": {
+    "Id": "jlpower-shortcuts",
+    "Name": "jlpower 快捷键",
+    "Description": "用全局快捷键切换 jlpower 功耗档位（Meta+Shift+F1..F7）",
+    "Version": "1.0",
+    "License": "MIT",
+    "EnabledByDefault": true,
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+  }
+}

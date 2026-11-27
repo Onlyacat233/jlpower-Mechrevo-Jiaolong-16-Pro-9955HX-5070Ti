@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""jlpower-tune —— CPU 降压（Curve Optimizer）+ 功耗墙调优脚手架。
+
+你明确说过「自己测」，所以这个工具只做三件事：
+  1. 帮你把某一档 CO 偏移写进去（可随时回 0）；
+  2. 跑一套有判据的测试并记录「过 / 不过」；
+  3. 按结果表逐档往前推，找到稳定边界。
+
+判据（不是"能开机就算过"）：
+  * 负载测试本身失败 / 非零退出        → 不过
+  * 内核日志出现 MCE / WHEA / 硬件错误 → 不过
+  * 进程被信号杀死 / 系统重启          → 不过
+  * 测试后校验值不一致（stress-ng --verify）→ 不过
+
+用法：
+  sudo jlpower-tune status                 看现状
+  sudo jlpower-tune apply -10              写入全核 CO = -10
+  sudo jlpower-tune reset                  回 0
+  sudo jlpower-tune verify -10             写入并跑一轮完整验证
+  sudo jlpower-tune sweep --from -5 --step -5 --to -40
+  sudo jlpower-tune report                 看历史结果
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+
+def _bootstrap() -> None:
+    here = os.path.dirname(os.path.realpath(__file__))
+    for cand in (os.environ.get("JLPOWER_LIB"),
+                 os.path.join(here, "..", "lib"),
+                 "/usr/lib/jlpower"):
+        if cand and os.path.isdir(os.path.join(cand, "jlpower")):
+            sys.path.insert(0, os.path.abspath(cand))
+            return
+
+
+_bootstrap()
+
+from jlpower.core import load_config, read_text  # noqa: E402
+
+RESULTS = Path("/var/lib/jlpower/co-results.json")
+MARKERS = ("Machine check", "MCE", "WHEA", "Hardware Error", "mce:")
+
+
+# ------------------------------------------------------------------ CO ------
+def ryzenadj() -> str | None:
+    return shutil.which("ryzenadj")
+
+
+def apply_co(offset: int) -> tuple[bool, str]:
+    exe = ryzenadj()
+    if not exe:
+        return False, "没装 ryzenadj（AUR: ryzenadj）"
+    r = subprocess.run([exe, f"--set-coall={offset}"],
+                       capture_output=True, text=True, timeout=25)
+    out = (r.stdout + r.stderr).strip()
+    return r.returncode == 0, out[-600:] or f"exit {r.returncode}"
+
+
+def co_owner() -> str:
+    try:
+        return load_config().get("cpu.co_owner", "os")
+    except Exception:  # noqa: BLE001
+        return "os"
+
+
+def co_supported() -> tuple[bool, str]:
+    exe = ryzenadj()
+    if not exe:
+        return False, "ryzenadj 未安装"
+    r = subprocess.run([exe, "-i"], capture_output=True, text=True, timeout=25)
+    out = (r.stdout + r.stderr)
+    if "Unable to get" in out or "unknown" in out.lower():
+        return True, "写入通道可能可用，但 PM table 读不到（Fire Range 已知问题）"
+    return True, ""
+
+
+# ------------------------------------------------------------- 测试 ---------
+def kernel_markers_since(ts: float) -> list[str]:
+    try:
+        r = subprocess.run(["journalctl", "-k", "--since", f"@{int(ts)}", "--no-pager"],
+                           capture_output=True, text=True, timeout=30)
+        lines = (r.stdout or "").splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        return ["<读不到内核日志>"]
+    return [ln for ln in lines if any(m in ln for m in MARKERS)]
+
+
+def _kill_pg(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        return
+
+
+def run_cmd(cmd: list[str], timeout: int) -> tuple[int, str]:
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+    except OSError as exc:
+        return 127, str(exc)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, ((out or "") + (err or ""))[-1500:]
+    except subprocess.TimeoutExpired:
+        _kill_pg(p.pid)
+        try:
+            p.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.communicate()
+        return 124, "超时"
+    except BaseException:
+        _kill_pg(p.pid)
+        try:
+            p.communicate(timeout=3)
+        except BaseException:  # noqa: BLE001
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.communicate()
+            except BaseException:  # noqa: BLE001
+                pass
+        raise
+
+
+def pick_stress() -> tuple[str, list[str]]:
+    if shutil.which("stress-ng"):
+        return "stress-ng", ["stress-ng"]
+    if shutil.which("stress"):
+        return "stress", ["stress"]
+    if shutil.which("mprime"):
+        return "mprime", ["mprime"]
+    return "", []
+
+
+def test_phase(name: str, timeout: int, cores: int | None = None) -> dict:
+    tool, base = pick_stress()
+    ts = time.time()
+    res = {"phase": name, "ok": False, "detail": "", "secs": 0}
+    if not tool:
+        res["detail"] = "没有压测工具：请装 stress-ng（pacman -S stress-ng）"
+        return res
+
+    n = cores or (os.cpu_count() or 8)
+    if tool == "stress-ng":
+        cmd = base + ["--cpu", str(n), "--cpu-method", "all", "--verify",
+                      "--metrics-brief", "--timeout", f"{timeout}s"]
+    elif tool == "stress":
+        cmd = base + ["--cpu", str(n), "--timeout", f"{timeout}s"]
+    else:
+        cmd = base + ["-t"]
+
+    t0 = time.time()
+    rc, out = run_cmd(cmd, timeout + 90)
+    res["secs"] = round(time.time() - t0, 1)
+    markers = kernel_markers_since(ts)
+    if markers:
+        res["detail"] = "内核报错: " + " | ".join(markers[:2])[:300]
+        res["markers"] = markers[:5]
+        return res
+    if rc != 0:
+        low = out.lower()
+        if "unrecognised option" in low or "unknown option" in low or "error:" in low[:200]:
+            res["tool_error"] = True
+            res["detail"] = f"压测工具参数错误（不是降压不稳）: {out[-200:]}"
+        else:
+            res["detail"] = f"退出码 {rc}: {out[-300:]}"
+        return res
+    res["ok"] = True
+    # 留下"真的跑过"的证据：stress-ng 会报告实际通过的压力源数量
+    metrics = [ln.strip() for ln in out.splitlines()
+               if "passed:" in ln or "successful run" in ln]
+    res["metrics"] = metrics[:2]
+    proof = ""
+    for m in metrics:
+        if "passed:" in m:
+            proof = "（" + m.split("passed:")[-1].strip() + "）"
+            break
+    res["detail"] = f"{tool} 跑完 {res['secs']}s 无异常{proof}"
+    return res
+
+
+def test_idle(seconds: int) -> dict:
+    """低负载才是 CO 不稳的主要暴露场景（idle 掉压最容易崩）。"""
+    ts = time.time()
+    time.sleep(seconds)
+    markers = kernel_markers_since(ts)
+    ok = not markers
+    return {"phase": "idle", "ok": ok, "secs": seconds,
+            "detail": "无异常" if ok else "内核报错: " + " | ".join(markers[:2])[:300],
+            "markers": markers[:5]}
+
+
+def smoke() -> tuple[bool, str]:
+    """5 秒冒烟测试：确保压测命令本身是对的，避免把工具错误当成降压不稳。"""
+    tool, base = pick_stress()
+    if not tool:
+        return False, "没有压测工具"
+    if tool == "stress-ng":
+        cmd = base + ["--cpu", "2", "--cpu-method", "all", "--verify", "--timeout", "5s"]
+    elif tool == "stress":
+        cmd = base + ["--cpu", "2", "--timeout", "5s"]
+    else:
+        return True, f"{tool} 跳过冒烟"
+    rc, out = run_cmd(cmd, 60)
+    if rc == 0:
+        return True, f"{tool} 冒烟通过"
+    return False, f"{tool} 冒烟失败(rc={rc}): {out[-200:]}"
+
+
+def full_verify(offset: int, idle_s: int, load_s: int) -> dict:
+    ok, msg = apply_co(offset)
+    report: dict = {"offset": offset, "at": datetime.now().isoformat(timespec="seconds"),
+                    "apply_ok": ok, "apply_msg": msg, "phases": []}
+    if not ok:
+        report["verdict"] = "apply_failed"
+        return report
+
+    report["phases"].append(test_idle(idle_s))
+    report["phases"].append(test_phase("load-all", load_s))
+    report["phases"].append(test_phase("load-single", max(60, load_s // 3), cores=1))
+
+    passed = all(p["ok"] for p in report["phases"])
+    report["verdict"] = "pass" if passed else "fail"
+    return report
+
+
+def save_report(rep: dict) -> None:
+    RESULTS.parent.mkdir(parents=True, exist_ok=True)
+    hist = []
+    if RESULTS.exists():
+        try:
+            hist = json.loads(RESULTS.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            hist = []
+    hist.append(rep)
+    RESULTS.write_text(json.dumps(hist, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def report_table() -> str:
+    if not RESULTS.exists():
+        return "还没有记录。先跑 `sudo jlpower-tune verify -5`。"
+    try:
+        hist = json.loads(RESULTS.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"读取历史记录失败：{exc}"
+    rows = ["时间                 CO偏移   结果      说明"]
+    for h in hist:
+        off = h.get("offset")
+        off_s = f"{off:>6}" if off is not None else "     -"
+        if h.get("invalid"):
+            rows.append(f"{h.get('at', '?'):<20} {off_s}   无效     {h.get('note','工具错误')}")
+            continue
+        bad = [p for p in h.get("phases", []) if not p.get("ok")]
+        note = "全部通过" if h.get("verdict") == "pass" else (
+            ("失败: " + bad[0]["detail"][:60]) if bad else h.get("apply_msg", "")[:60])
+        rows.append(f"{h.get('at', '?'):<20} {off_s}   {h.get('verdict', '?'):<8} {note}")
+    # 稳定下限
+    passes = [h["offset"] for h in hist
+              if h.get("verdict") == "pass" and not h.get("invalid")
+              and h.get("offset") is not None]
+    if passes:
+        rows.append("")
+        rows.append(f"目前验证通过的最小偏移（最激进）：{min(passes)}")
+    return "\n".join(rows)
+
+
+# ------------------------------------------------------------------ main -----
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="jlpower-tune", description="CPU 降压 / 功耗墙调优")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="现状与工具可用性")
+
+    p_apply = sub.add_parser("apply", help="写入 CO 偏移（负值 = 降压）")
+    p_apply.add_argument("offset", type=int)
+
+    p_ver = sub.add_parser("verify", help="写入并跑一轮验证")
+    p_ver.add_argument("offset", type=int)
+    p_ver.add_argument("--idle", type=int, default=300, help="空闲观察秒数，默认 300")
+    p_ver.add_argument("--load", type=int, default=900, help="满载秒数，默认 900")
+
+    p_sw = sub.add_parser("sweep", help="逐档扫描，找到稳定边界")
+    p_sw.add_argument("--from", dest="start", type=int, default=-5)
+    p_sw.add_argument("--step", type=int, default=-5)
+    p_sw.add_argument("--to", dest="stop", type=int, default=-40)
+    p_sw.add_argument("--idle", type=int, default=180)
+    p_sw.add_argument("--load", type=int, default=600)
+
+    sub.add_parser("reset", help="CO 归零")
+    p_burn = sub.add_parser("burn", help="只跑压力测试，不碰 CO（BIOS 管 CO 时用这个）")
+    p_burn.add_argument("--idle", type=int, default=300)
+    p_burn.add_argument("--load", type=int, default=900)
+    p_burn.add_argument("--single", type=int, default=300)
+    sub.add_parser("report", help="历史结果表")
+
+    args = ap.parse_args(argv)
+    if os.geteuid() != 0:
+        print("需要 root", file=sys.stderr)
+        return 1
+
+    from jlpower.core import hardware_check
+    _ok, _msg = hardware_check(load_config())
+    if not _ok:
+        print(f"拒绝执行——{_msg}", file=sys.stderr)
+        return 2
+
+    if args.cmd == "status":
+        ok, note = co_supported()
+        print(f"CO 归属       {co_owner()}"
+              + ("（BIOS 的 Curve Optimizer 管理，OS 不写）" if co_owner() == "bios" else ""))
+        cfg = load_config()
+        pol = Path("/sys/devices/system/cpu/cpufreq/policy0")
+        print(f"ryzenadj      {ryzenadj() or '未安装'}")
+        print(f"CO 通道       {'可用' if ok else '不可用'}  {note}")
+        print(f"压测工具      {pick_stress()[0] or '无（装 stress-ng）'}")
+        print(f"当前 EPP      {read_text(pol / 'energy_performance_preference')}")
+        print(f"当前 boost    {read_text('/sys/devices/system/cpu/cpufreq/boost')}")
+        try:
+            max_mhz = f"{int(read_text(pol / 'cpuinfo_max_freq')) // 1000} MHz"
+        except (OSError, ValueError):
+            max_mhz = "?"
+        print(f"最大频率      {max_mhz}")
+        if cfg.profiles:
+            print(f"档位          {', '.join(cfg.profiles)}")
+        return 0
+
+    if args.cmd in ("apply", "verify", "sweep", "reset") and co_owner() == "bios":
+        print("✗ 当前配置 [cpu] co_owner = \"bios\"，CO 由 BIOS 管理。", file=sys.stderr)
+        print("  想用 OS 侧调，先把 co_owner 改成 \"os\" 并清掉 BIOS 的 Curve Optimizer。",
+              file=sys.stderr)
+        print("  只想验证当前 BIOS 设置稳不稳：sudo jlpower-tune burn", file=sys.stderr)
+        return 2
+
+    if args.cmd == "apply":
+        ok, msg = apply_co(args.offset)
+        print(("✓ " if ok else "✗ ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "reset":
+        ok, msg = apply_co(0)
+        print(("✓ 已归零 " if ok else "✗ ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "report":
+        print(report_table())
+        return 0
+
+    daemon_was_active = subprocess.run(
+        ["systemctl", "is-active", "--quiet", "jlpowerd"], check=False
+    ).returncode == 0
+    if daemon_was_active:
+        print("⏸ 暂停 jlpowerd，避免压测期间热保护/插拔电覆写 CO…")
+        subprocess.run(["systemctl", "stop", "jlpowerd"], check=False)
+
+    def _on_term(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    import signal as _sig
+    _prev_term = _sig.signal(_sig.SIGTERM, _on_term)
+    _prev_hup = _sig.signal(_sig.SIGHUP, _on_term)
+    try:
+        if args.cmd == "burn":
+            ok, msg = smoke()
+            if not ok:
+                print(f"✗ 压测工具不可用：{msg}", file=sys.stderr)
+                return 2
+            print(f"✓ {msg}")
+            print("只压测，不写 CO。判据：内核 MCE/WHEA + 退出码。\n")
+            try:
+                phases = [test_idle(args.idle),
+                          test_phase("load-all", args.load),
+                          test_phase("load-single", max(60, args.single), cores=1)]
+            except KeyboardInterrupt:
+                print("\n⚠ 收到中断信号，压测中止", file=sys.stderr)
+                return 130
+            ok = all(p["ok"] for p in phases)
+            for p in phases:
+                print(f"  {'✓' if p['ok'] else '✗'} {p['phase']:<12} {p['detail']}")
+            print(f"\n结论: {'pass' if ok else 'fail'}")
+            rep = {"offset": None, "at": datetime.now().isoformat(timespec="seconds"),
+                   "apply_ok": True, "apply_msg": "burn（未写 CO）",
+                   "phases": phases, "verdict": "pass" if ok else "fail"}
+            save_report(rep)
+            return 0 if ok else 1
+
+        if args.cmd == "verify":
+            ok, msg = smoke()
+            if not ok:
+                print(f"✗ 压测工具不可用，未开始测试：{msg}", file=sys.stderr)
+                return 2
+            print(f"✓ {msg}")
+            rep = None
+            try:
+                rep = full_verify(args.offset, args.idle, args.load)
+            except KeyboardInterrupt:
+                print("\n⚠ 收到中断信号，测试中止", file=sys.stderr)
+                return 130
+            finally:
+                if rep is None or rep.get("verdict") != "pass":
+                    rb_ok, rb_msg = apply_co(0)
+                    print(f"↺ 验证未通过，已回退 CO=0（{'成功' if rb_ok else rb_msg}）", file=sys.stderr)
+            save_report(rep)
+            print(f"CO={args.offset}  结论={rep['verdict']}")
+            for p in rep["phases"]:
+                print(f"  {'✓' if p['ok'] else '✗'} {p['phase']:<12} {p['detail']}")
+            return 0 if rep["verdict"] == "pass" else 1
+
+        if args.cmd == "sweep":
+            print(f"从 {args.start} 开始，每档 {args.step}，到 {args.stop} 为止")
+            print("每一档都会跑 idle + 满载 + 单核；任何一档失败就停，回退到上一档。\n")
+            ok, msg = smoke()
+            if not ok:
+                print(f"✗ 压测工具不可用，未开始扫描：{msg}", file=sys.stderr)
+                return 2
+            print(f"✓ {msg}\n")
+            best = 0
+            off = args.start
+            completed = False
+            try:
+                while (args.step < 0 and off >= args.stop) or (args.step > 0 and off <= args.stop):
+                    print(f"--- 测试 CO={off} ---", flush=True)
+                    rep = full_verify(off, args.idle, args.load)
+                    save_report(rep)
+                    for p in rep["phases"]:
+                        print(f"  {'✓' if p['ok'] else '✗'} {p['phase']:<12} {p['detail']}")
+                    if any(p.get("tool_error") for p in rep["phases"]):
+                        print("\n⚠ 压测工具报错，本次结果不可信，已中止（CO 回退到 " + str(best) + "）")
+                        return 2
+                    if rep["verdict"] != "pass":
+                        print(f"\n✗ CO={off} 失败，回退到 {best}")
+                        break
+                    best = off
+                    off += args.step
+                completed = True
+            except KeyboardInterrupt:
+                print(f"\n⚠ 收到中断信号，已回退 CO={best}", file=sys.stderr)
+                return 130
+            finally:
+                apply_co(best)
+            if completed:
+                print(f"\n稳定边界：{best}")
+                print("")
+                print("下一步：把这个值写进 /etc/jlpower/profiles.toml 的 cpu_co 字段，例如")
+                print(f"  [profiles.game]\ncpu_co = {best}")
+                print("然后 jlpower reload —— daemon 每次切档会自动重放（SMU 写入不持久，重启会丢）")
+            return 0
+    finally:
+        _sig.signal(_sig.SIGTERM, _prev_term)
+        _sig.signal(_sig.SIGHUP, _prev_hup)
+        if daemon_was_active:
+            print("▶ 恢复运行 jlpowerd（将按 profiles.toml 重放当前档位 CO）…")
+            subprocess.run(["systemctl", "start", "jlpowerd"], check=False)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

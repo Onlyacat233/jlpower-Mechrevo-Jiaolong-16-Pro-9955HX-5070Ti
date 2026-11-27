@@ -1,0 +1,114 @@
+# jlpower 主配置 —— MECHREVO 蛟龙16 Pro (X6xR55xK / 9955HX / RTX 5070 Ti Laptop)
+#
+# 所有值都可在 daemon 运行中通过 `jlpower reload` 重新加载。
+# 十六进制用 0x 前缀（TOML 原生支持）。
+
+[hardware]
+# 机型指纹校验。换机器（例如把硬盘插到别的电脑）时，daemon 会拒绝启动，
+# 避免往别人的 EC / CPU / GPU 写寄存器。
+enforce          = true
+vendor           = "MECHREVO"
+product_contains = "JIAOLONG"
+board_contains   = "X6xR55xK"
+
+[general]
+# 交流适配器状态文件（1 = 插电）
+ac_supply = "/sys/class/power_supply/AC0/online"
+state_dir = "/var/lib/jlpower"   # 备份 / 持久状态
+run_dir   = "/run/jlpower"       # 当前运行时状态
+log_file  = "/var/log/jlpower/jlpower.log"
+poll_ms   = 3000
+
+# 电源/估算/历史参数
+# platform_overhead_w = 10.0   # 插电估算时的平台固定开销 (W)，可用 `sudo jlpower-powerstat --calibrate --save` 标定
+
+# 插拔电自动切换（其余场景一律手动）
+auto_switch = true
+on_ac       = "office"
+on_battery  = "battery"
+
+# 若目标 profile 需要的 MUX 模式与当前不一致，先写 EFI 变量再倒计时询问是否重启
+mux_auto_prompt   = true
+# manual = 只有你手动切档时才弹重启提示；always = 插拔电/开机也弹
+mux_prompt_on     = "manual"
+mux_prompt_seconds = 30
+
+[ec]
+# EC 走 ACPI 方法调 EC RAM（需要 acpi_call 内核模块）
+enabled    = true
+acpi_call  = "/proc/acpi/call"
+# 命名空间路径由 `jlpower probe` 自动发现，这里写默认猜测值
+read_method  = '\_SB.INOU.ECRR'
+write_method = '\_SB.INOU.ECRW'
+
+# —— 寄存器表（N.1.15+ 实机复核）——
+reg_perf_mode   = 0x0751   # 性能模式（物理键实测：办公 A0 / 均衡 20 / 狂暴 30）
+reg_quiet_boost = 0x0728   # 01 = 静音(风扇上限压低)，00 = 高能
+reg_cc_online   = 0x0741   # ⚠️ bit0 = 软件接管位（置 1 会屏蔽物理键，默认保持 0x80 不碰）
+reg_fan_cpu     = 0x075B   # 风扇挡位 0x00-0xC8
+reg_fan_gpu     = 0x075C
+reg_rpm_cpu     = 0x0464   # 大端 RPM
+reg_rpm_gpu     = 0x046B   # 小端 RPM
+
+# 物理键实际使用的三档（实测）：办公 A0 / 均衡 20 / 狂暴 30
+perf_office   = 0xA0
+perf_balanced = 0x20
+perf_beast    = 0x30
+
+# EC 性能模式归谁管：
+#   "key" = 物理键管（默认），OS 只读不写，避免互相覆盖
+#   "os"  = daemon 写；会先置 0x0741 bit0 接管，代价是物理键失效
+perf_mode_owner = "key"
+# 是否置 0x0741 bit0（"软件接管"）。置上后物理键失效，默认 false
+set_cc_online   = false
+
+# 物理键同步到 CPU EPP 的映射（仅在 sync_cpu_with_key=true 时生效）
+sync_cpu_with_key = true
+sync_office_epp   = "power"
+sync_balanced_epp = "balance_performance"
+sync_turbo_epp    = "performance"
+
+# 每次写都读回校验；不一致就记 error 并回滚
+verify_readback = true
+
+[mux]
+# 独显直连 / 混合 的开关存在 EFI 变量里，改完必须重启才生效。
+#
+# ⚠️ offset 是 **efivarfs 文件内偏移**（文件开头 4 字节是属性，之后才是 payload）。
+#    逆向资料只说了“0x66”，没说是文件偏移还是 payload 偏移；而且本机 BIOS
+#    N.1.15 的 payload 布局和资料（N.1.12）对不齐，所以默认不信任、不允许写。
+#
+# 标定流程（一次就够）：
+#   jlpower mux snapshot      # 记录当前模式下的变量
+#   → 进 BIOS 把模式切到另一种 → 重启
+#   jlpower mux snapshot      # 再记录一次
+#   jlpower mux diff          # 只差一个字节的话，它会告诉你偏移是多少
+#   把下面的 offset 改成 diff 报的偏移，verified 改成 true，然后 jlpower reload
+enabled  = true
+var_glob = "/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593"
+offset   = 0x66
+verified = false
+direct   = 0x01
+hybrid   = 0x00
+
+[cpu]
+# CO（曲线降压）的归属者：
+#   "os"   = 由 jlpowerd 通过 ryzenadj 写 SMU（重启丢失，daemon 每次重放）
+#   "bios" = 由 BIOS 的 Curve Optimizer 管理，daemon 和 jlpower-tune 都不碰
+# ⚠️ 两边同时写是未定义行为（可能是覆盖，也可能叠加），必须二选一
+co_owner   = "os"
+boost_path = "/sys/devices/system/cpu/cpufreq/boost"
+ryzenadj   = "ryzenadj"     # AUR ryzenadj；缺失则跳过 PPT 调节
+
+[gpu]
+powerd_service = "nvidia-powerd.service"
+# ctgp_offset 的单位/上限无公开文档，先限制在 0-60，配合实测标定
+ctgp_max = 60
+# 没有 ctgp_offset sysfs 时，是否允许直接写 EC 0x0744。
+# 这个寄存器的语义/单位/启用位都没有驱动确认，默认 false（跳过，不猜）。
+ec_fallback = false
+
+[ui]
+# 托盘/CLI 用来提示的对话框
+dialog = "kdialog"
+notify = "notify-send"

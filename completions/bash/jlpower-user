@@ -1,0 +1,15 @@
+# jlpower-user —— 会话总线转发器（自启动）（jlpower 自动生成）
+_jlpower_user() {
+    local cur prev words cword
+    _init_completion || return
+    local subs=""
+    local opts="--help"
+    if [[ $cword -le 1 ]]; then
+        COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
+        return
+    fi
+    case "${words[1]}" in
+        *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
+    esac
+}
+complete -F _jlpower_user jlpower-user

@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""jlpower 托盘（KDE Plasma 6 / Wayland）。
+
+经验教训：
+  * 档位项不要用 CheckMenuItem/RadioMenuItem —— AppIndicator 通过 dbusmenu
+    导出菜单，带 toggle 状态的项在部分宿主上点击不触发 activation 回调。
+    改用普通 MenuItem + 文本前缀标记当前档位，点击回调最可靠。
+  * 菜单只建一次，刷新时只改文本，避免重建时把正在点击的项销毁。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime
+
+
+def _bootstrap() -> None:
+    here = os.path.dirname(os.path.realpath(__file__))
+    for cand in (os.environ.get("JLPOWER_LIB"),
+                 os.path.join(here, "..", "lib"),
+                 "/usr/lib/jlpower"):
+        if cand and os.path.isdir(os.path.join(cand, "jlpower")):
+            sys.path.insert(0, os.path.abspath(cand))
+            return
+
+
+_bootstrap()
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AyatanaAppIndicator3", "0.1")
+gi.require_version("Gio", "2.0")
+from gi.repository import AyatanaAppIndicator3 as AppIndicator  # noqa: E402
+from gi.repository import Gtk, GLib  # noqa: E402
+
+from jlpower.client import Client, DaemonUnavailable  # noqa: E402
+
+APP_ID = "jlpower-tray"
+PROFILES = [
+    ("game", "游戏 / 重载", "独显直连 + 狂暴 + 满 TGP"),
+    ("ai", "AI / 渲染", "dGPU 吃满，CPU 让电"),
+    ("office", "插电办公", "写入 / 编译，收敛功耗"),
+    ("present", "会议 / 演示", "低噪、稳定、不降频"),
+    ("silent", "夜深静音", "风扇最低，温度优先"),
+    ("battery", "拔电续航", "60Hz + 限功耗 + 锁显存"),
+]
+MUX_LABEL = {"direct": "独显直连", "hybrid": "混合模式", "unknown": "未知"}
+LOG = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+                   "jlpower", "tray.log")
+LOG_MAX_BYTES = 1024 * 1024
+
+
+def log(msg: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        if os.path.exists(LOG) and os.path.getsize(LOG) >= LOG_MAX_BYTES:
+            os.replace(LOG, LOG + ".1")
+        with open(LOG, "a") as f:
+            f.write(f"{datetime.now():%m-%d %H:%M:%S} {msg}\n")
+    except OSError:
+        pass
+
+
+class Tray:
+    def __init__(self) -> None:
+        self.client = Client()
+        self.status: dict = {}
+        self._mux_dialog_open = False
+        self._last_err: str | None = None
+
+        self.ind = AppIndicator.Indicator.new(
+            APP_ID, "preferences-system-power-management",
+            AppIndicator.IndicatorCategory.SYSTEM_SERVICES)
+        self.ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        self.ind.set_title("jlpower")
+
+        self.menu = Gtk.Menu()
+        self.ind.set_menu(self.menu)
+        self.items: dict[str, Gtk.MenuItem] = {}
+        self._build_once()
+
+        self.refresh()
+        self._subscribe()
+        GLib.timeout_add_seconds(10, self._tick)
+        log("托盘启动")
+
+    # ---------------------------------------------------------- 只建一次 --
+    def _build_once(self) -> None:
+        self.head = Gtk.MenuItem(label="jlpower")
+        self.head.set_sensitive(False)
+        self.menu.append(self.head)
+
+        for name, label, desc in PROFILES:
+            it = Gtk.MenuItem(label=label)
+            it.set_tooltip_text(desc)
+            it.connect("activate", self._on_click, name)
+            self.menu.append(it)
+            self.items[name] = it
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        self.mux_head = Gtk.MenuItem(label="显卡：?")
+        self.mux_head.set_sensitive(False)
+        self.menu.append(self.mux_head)
+        for mode in ("direct", "hybrid"):
+            it = Gtk.MenuItem(label=f"  切到{MUX_LABEL[mode]}…")
+            it.connect("activate", self._on_mux_click, mode)
+            self.menu.append(it)
+        self.mux_restore = Gtk.MenuItem(label="  从备份恢复…")
+        self.mux_restore.connect("activate", lambda _w: self._restore_mux())
+        self.menu.append(self.mux_restore)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+        for label, cb in (("按电源自动选档", lambda _w: self._call("auto")),
+                          ("恢复默认功耗", lambda _w: self._call("restore")),
+                          ("刷新", lambda _w: self.refresh()),
+                          ("退出托盘", lambda _w: Gtk.main_quit())):
+            it = Gtk.MenuItem(label=label)
+            it.connect("activate", cb)
+            self.menu.append(it)
+
+        self.menu.show_all()
+
+    # ------------------------------------------------------------- 刷新 --
+    def refresh(self) -> bool:
+        try:
+            self.status = self.client.status() or {}
+            self._last_err = None
+        except DaemonUnavailable as exc:
+            err = str(exc)
+            if err != self._last_err:
+                log(f"daemon 不可用: {err}")
+                self._last_err = err
+            self.status = {}
+        st = self.status
+        cur = st.get("profile", "")
+        label = st.get("profile_label") or "（daemon 未运行）"
+        src = "插电" if st.get("ac_online") else ("电池" if st.get("ac_online") is False else "?")
+        bat = (st.get("battery") or {}).get("capacity", "?")
+        ecm = (st.get("ec") or {}).get("mode") or {}
+        ecm_txt = f"  ·  EC {ecm.get('label')}" if ecm.get("label") else ""
+        self.head.set_label(f"当前：{label}  ·  {src} {bat}%{ecm_txt}")
+
+        for name, plabel, _d in PROFILES:
+            mark = "● " if name == cur else "   "
+            self.items[name].set_label(f"{mark}{plabel}")
+
+        now_raw, want_raw = st.get("mux", ""), st.get("mux_intent", "")
+        now = MUX_LABEL.get(now_raw, now_raw or "?")
+        want = MUX_LABEL.get(want_raw, want_raw or "?")
+        pending = f"（变量={want}，待重启）" if (want_raw in ("direct", "hybrid") and now_raw != want_raw) else ""
+        self.mux_head.set_label(f"显卡：{now}{pending}")
+        self.ind.set_title(f"jlpower · {label}")
+        # GLib.idle_add(self.refresh) 必须返回 False 才只执行一次；周期刷新由 _tick 返回 True 维持
+        return False
+
+    def _tick(self) -> bool:
+        self.refresh()
+        return True
+
+    def _subscribe(self) -> None:
+        try:
+            self.client.on_signal("ProfileChanged", lambda payload: self._on_profile(payload))
+            self.client.on_signal("MuxChangePending", lambda cur, want: self._on_mux_pending(cur, want))
+            log("已订阅 daemon 信号")
+        except Exception as exc:  # noqa: BLE001
+            log(f"订阅信号失败: {exc}")
+
+    def _on_profile(self, payload: str) -> None:
+        try:
+            res = json.loads(payload)
+        except json.JSONDecodeError:
+            return
+        label = res.get("label") or res.get("profile")
+        if label and res.get("ok", True):
+            self._notify(f"已切到：{label}")
+        GLib.idle_add(self.refresh)
+
+    def _on_mux_pending(self, current: str, wanted: str) -> None:
+        GLib.idle_add(self._countdown_dialog, current, wanted)
+
+    # ------------------------------------------------------------- 动作 --
+    def _notify(self, text: str) -> None:
+        subprocess.run(["notify-send", "-a", "jlpower", "-i",
+                        "preferences-system-power-management", "jlpower", text], check=False)
+
+    def _on_click(self, _widget, name: str) -> None:
+        log(f"点击档位 {name}")
+        try:
+            res = self.client.set_profile(name)
+        except DaemonUnavailable as exc:
+            log(f"切档失败: {exc}")
+            self._notify(f"切档失败：{exc}")
+            return
+        if res and res.get("ok"):
+            log(f"切档成功 {name}")
+        else:
+            bad = [s for s in (res or {}).get("steps", []) if not s["ok"] and not s.get("skipped")]
+            msg = bad[0]["name"] + " " + bad[0].get("detail", "") if bad else "未知错误"
+            log(f"切档部分失败 {name}: {msg}")
+            self._notify(f"切档失败：{msg[:60]}")
+        self.refresh()
+
+    def _call(self, what: str) -> None:
+        log(f"调用 {what}")
+        try:
+            (self.client.auto if what == "auto" else self.client.restore)()
+        except DaemonUnavailable as exc:
+            log(f"{what} 失败: {exc}")
+            self._notify(str(exc))
+        self.refresh()
+
+    def _on_mux_click(self, _w, mode: str) -> None:
+        log(f"点击切换显卡模式 {mode}")
+        self._switch_mux(mode)
+
+    def _switch_mux(self, mode: str) -> None:
+        label = MUX_LABEL[mode]
+        dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.OK_CANCEL,
+                                text=f"切换到{label}？")
+        dlg.format_secondary_text("这是 BIOS 级硬件通路切换，必须重启才生效。\n"
+                                  "变量会自动备份，可用菜单里的“从备份恢复”回退。")
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+        self._apply_mux(mode)
+
+    def _apply_mux(self, mode: str) -> None:
+        label = MUX_LABEL[mode]
+        try:
+            res = self.client.set_mux(mode)
+        except DaemonUnavailable as exc:
+            self._notify(str(exc))
+            return
+        if not res or not res.get("ok"):
+            self._notify(f"写入失败：{(res or {}).get('step', {}).get('detail')}")
+            return
+        self._ask_reboot(f"变量已写入，重启后进入{label}。")
+
+    def _restore_mux(self) -> None:
+        try:
+            res = self.client.restore_mux()
+        except DaemonUnavailable as exc:
+            self._notify(str(exc))
+            return
+        if res and res.get("ok"):
+            self._ask_reboot("已从备份恢复，重启后生效。")
+        else:
+            self._notify(f"恢复失败：{(res or {}).get('step', {}).get('detail')}")
+
+    def _ask_reboot(self, text: str) -> None:
+        dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.INFO,
+                                buttons=Gtk.ButtonsType.OK_CANCEL, text=text)
+        dlg.format_secondary_text("现在重启？")
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK:
+            subprocess.run(["systemctl", "reboot"], check=False)
+
+    def _countdown_dialog(self, current: str, wanted: str) -> bool:
+        if self._mux_dialog_open:
+            return False
+        self._mux_dialog_open = True
+        secs = 30
+        dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.OK_CANCEL,
+                                text=f"要不要切到{MUX_LABEL.get(wanted, wanted)}？")
+        state = {"left": secs, "done": False, "timed_out": False}
+
+        def tick() -> bool:
+            if state["done"]:
+                return False
+            state["left"] -= 1
+            if state["left"] <= 0:
+                state["done"] = True
+                state["timed_out"] = True
+                dlg.response(Gtk.ResponseType.CANCEL)
+                return False
+            dlg.format_secondary_text(f"当前是{MUX_LABEL.get(current, current)}。\n"
+                                      f"{state['left']} 秒后自动放弃（不会重启）。")
+            return True
+
+        dlg.format_secondary_text(f"当前是{MUX_LABEL.get(current, current)}。\n"
+                                  f"{secs} 秒后自动放弃（不会重启）。")
+        tid = GLib.timeout_add_seconds(1, tick)
+        try:
+            resp = dlg.run()
+            state["done"] = True
+            if not state["timed_out"]:
+                GLib.source_remove(tid)
+            dlg.destroy()
+        finally:
+            self._mux_dialog_open = False
+        if resp == Gtk.ResponseType.OK:
+            self._apply_mux(wanted)
+        return False
+
+
+def main() -> int:
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        log("没有图形会话，托盘不启动")
+        return 1
+    Tray()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

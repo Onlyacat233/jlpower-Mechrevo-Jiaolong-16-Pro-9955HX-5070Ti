@@ -1,0 +1,20 @@
+# jlpower —— 蛟龙16 Pro 场景化功耗控制（jlpower 自动生成）
+_jlpower() {
+    local cur prev words cword
+    _init_completion || return
+    local subs="status list auto restore reload selftest fan history profile mux game ai office battery silent present"
+    local opts="--json --yes --help"
+    if [[ $cword -le 1 ]]; then
+        COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
+        return
+    fi
+    case "${words[1]}" in
+        restore) COMPREPLY=($(compgen -W "--yes" -- "$cur")) ;;
+        fan) COMPREPLY=($(compgen -W "quiet normal max auto show" -- "$cur")) ;;
+        history) COMPREPLY=($(compgen -W "--hours --tail --json" -- "$cur")) ;;
+        profile) COMPREPLY=($(compgen -W "game ai office battery silent present" -- "$cur")) ;;
+        mux) COMPREPLY=($(compgen -W "status snapshot diff direct hybrid restore --yes" -- "$cur")) ;;
+        *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
+    esac
+}
+complete -F _jlpower jlpower

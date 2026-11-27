@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""jlpower —— 场景化功耗控制命令行。
+
+用法速查：
+  jlpower status                 看当前状态
+  jlpower game                   切到游戏档（也可 ai/office/battery/silent/present）
+  jlpower auto                   按插电状态自动选档
+  jlpower restore                回到出厂安全状态
+  jlpower mux                    看显卡模式
+  jlpower mux hybrid             写 EFI 变量切混合（会问是否重启）
+  jlpower mux restore            从备份恢复
+  jlpower list                   列出所有档位
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+
+def _bootstrap() -> None:
+    here = os.path.dirname(os.path.realpath(__file__))
+    for cand in (os.environ.get("JLPOWER_LIB"),
+                 os.path.join(here, "..", "lib"),
+                 "/usr/lib/jlpower"):
+        if cand and os.path.isdir(os.path.join(cand, "jlpower")):
+            sys.path.insert(0, os.path.abspath(cand))
+            return
+
+
+_bootstrap()
+
+from jlpower.client import Client, DaemonUnavailable  # noqa: E402
+from jlpower import display as jl_display  # noqa: E402
+
+SHORTCUTS = ("game", "ai", "office", "battery", "silent", "present")
+MUX_LABEL = {"direct": "独显直连", "hybrid": "混合模式(核显出图)", "unknown": "未知"}
+
+
+# ------------------------------------------------------------------ 输出 ----
+def _icon(ok: bool | None) -> str:
+    return "✓" if ok else ("–" if ok is None else "✗")
+
+
+def print_status(st: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        return
+
+    bat = st.get("battery") or {}
+    cpu = st.get("cpu") or {}
+    dg = st.get("dgpu") or {}
+    disp = st.get("displays") or {}
+    ec = st.get("ec") or {}
+    therm = st.get("thermals") or {}
+    fans = st.get("fans") or {}
+
+    src = "插电" if st.get("ac_online") else ("电池" if st.get("ac_online") is False else "未知")
+    print(f"档位     {st.get('profile_label')}  ({st.get('profile')})"
+          f"{'  [自动]' if st.get('auto') else ''}")
+    rt = st.get("runtime") or {}
+    if rt.get("mode") == "discharge" and rt.get("hours"):
+        rtxt = f"续航约 {rt['hours']:.1f} h"
+    elif rt.get("mode") == "charge" and rt.get("hours"):
+        rtxt = f"充满约 {rt['hours']:.1f} h"
+    elif rt.get("mode") == "full":
+        rtxt = "已充满"
+    else:
+        rtxt = ""
+    etext = f"  剩余 {rt['energy_wh']:.1f} Wh" if rt.get("energy_wh") else ""
+    print(f"电源     {src}   电池 {bat.get('capacity', '?')}%  "
+          f"{bat.get('power_w', '?')}W{etext}   {rtxt}")
+    mux_raw, mux_want_raw = st.get("mux", ""), st.get("mux_intent", "")
+    mux_now = MUX_LABEL.get(mux_raw, mux_raw)
+    mux_want = MUX_LABEL.get(mux_want_raw, mux_want_raw)
+    extra = "  ← 重启后生效" if (mux_want_raw in ("direct", "hybrid") and mux_raw != mux_want_raw) else ""
+    print(f"显卡     {mux_now}   变量={mux_want}{extra}")
+    if disp.get("edp_owner"):
+        print(f"内屏     {disp['edp_owner']}   外接={disp.get('external')}")
+    if dg.get("suspended"):
+        print(f"dGPU     休眠中 ({dg.get('power_state') or st.get('dgpu_power_state')})")
+    else:
+        print(f"dGPU     {dg.get('name', '?')}  {dg.get('power_w', '?')}W / 当前上限 {dg.get('limit_w', '?')}W（最大 {dg.get('max_limit_w', '?')}W）  {dg.get('temp_c', '?')}℃  {st.get('dgpu_power_state')}")
+    print(f"CPU      {cpu.get('cur_mhz', '?')}MHz  上限 {cpu.get('scaling_max_mhz', '?')}MHz  "
+          f"boost={cpu.get('boost')}  EPP={','.join(cpu.get('epp') or [])}")
+    t = "  ".join(f"{k}={v}℃" for k, v in therm.items())
+    f = "  ".join(f"{k}={v}" for k, v in fans.items() if k.startswith("cpu") or k.startswith("gpu"))
+    if t:
+        print(f"温度     {t}")
+    if f:
+        print(f"风扇     {f}")
+    mode = ec.get("mode") or {}
+    owner = "物理键" if ec.get("perf_owner") == "key" else "软件"
+    if mode:
+        print(f"EC       {_fmt_ec_mode(mode)}   性能档归属：{owner}")
+    else:
+        print(f"EC       {'可用' if ec.get('available') else '不可用: ' + str(ec.get('error'))}")
+    print(f"ctgp     {st.get('ctgp_path') or '无 sysfs 通道'}")
+
+
+def _fmt_ec_mode(mode: dict | None) -> str:
+    if not mode:
+        return "?"
+    val = mode.get("value")
+    val_s = f"0x{val:02X}" if val is not None else "N/A"
+    return f"{mode.get('label', '?')} ({val_s})"
+
+
+def print_result(res: dict, as_json: bool = False) -> None:
+    if not res:
+        print("（daemon 无返回）")
+        return
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        return
+    if res.get("error"):
+        print(f"失败：{res['error']}", file=sys.stderr)
+        return
+    prof = res.get("label") or res.get("profile") or "?"
+    ok = res.get("ok")
+    print(f"{_icon(ok)} {prof}")
+    for s in res.get("steps", []):
+        mark = "✓" if s["ok"] else ("–" if s.get("skipped") else "✗")
+        print(f"   {mark} {s['name']}  {s.get('detail', '')}")
+    if res.get("mux_pending"):
+        print(f"\n注意：该档位需要 {MUX_LABEL.get(res['mux_pending'], res['mux_pending'])}，"
+              f"重启后生效。用 `jlpower mux {res['mux_pending']}` 切换。")
+
+
+# ------------------------------------------------------------------ 交互 ----
+def _have(exe: str) -> bool:
+    from shutil import which
+    return which(exe) is not None
+
+
+def ask_yes_no(title: str, text: str) -> bool:
+    has_gui = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+    if has_gui and _have("kdialog"):
+        r = subprocess.run(["kdialog", "--title", title, "--yesno", text], check=False)
+        return r.returncode == 0
+    if has_gui and _have("zenity"):
+        r = subprocess.run(["zenity", "--question", f"--title={title}", f"--text={text}"],
+                           check=False)
+        return r.returncode == 0
+    try:
+        ans = input(f"{text} [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans in ("y", "yes")
+
+
+# ------------------------------------------------------------------ 动作 ----
+def cmd_mux(cli: Client, args) -> int:
+    target = args.mode or "status"
+    if target == "status":
+        st = cli.status()
+        now = st.get("mux", "unknown")
+        want = st.get("mux_intent", "unknown")
+        print(f"当前生效：{MUX_LABEL.get(now, now)}")
+        print(f"变量记录：{MUX_LABEL.get(want, want)}")
+        if want in ("direct", "hybrid") and now != want:
+            print("→ 变量与当前不一致：要么改过没重启，要么 offset 配错了（先跑 mux diff）")
+        snaps = st.get("mux_snapshots") or []
+        if snaps:
+            pos = ", ".join(st.get("mux_diff_positions") or []) or "无"
+            print(f"快照     {', '.join(snaps)}   差异位置 {pos}")
+        elif not st.get("mux_verified"):
+            print("⚠  还没有任何模式快照，切换被禁用。")
+            print("   流程：在两种模式下各跑一次 `jlpower mux snapshot`（中间进 BIOS 切模式）")
+        return 0
+
+    if target == "snapshot":
+        res = cli.mux_snapshot()
+        if not res or not res.get("ok"):
+            print(f"失败：{(res or {}).get('step', {}).get('detail', '未知')}", file=sys.stderr)
+            return 1
+        print(f"✓ 已记录（{res.get('mode')}）：{res['step'].get('detail', '')}")
+        print("\n下一步：进 BIOS 切一次显卡模式 → 重启 → 再跑一次 `jlpower mux snapshot`"
+              " → 然后 `jlpower mux diff`")
+        return 0
+
+    if target == "diff":
+        res = cli.mux_diff()
+        if not res:
+            print("daemon 无返回", file=sys.stderr)
+            return 1
+        print(res.get("step", {}).get("detail", ""))
+        return 0 if res.get("ok") else 1
+
+    if target == "restore":
+        if not getattr(args, "yes", False) and not ask_yes_no("jlpower", "从备份恢复 MUX 变量？（改完需重启生效）"):
+            return 1
+        res = cli.restore_mux()
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+        elif res and res.get("ok"):
+            print(f"✓ 已恢复：{res.get('step', {}).get('detail', '')}")
+        else:
+            detail = (res or {}).get("step", {}).get("detail") or (res or {}).get("error") or "未知错误"
+            print(f"✗ 恢复失败：{detail}", file=sys.stderr)
+        return 0 if res and res.get("ok") else 1
+
+    if target not in ("direct", "hybrid"):
+        print("mux 参数：status | snapshot | diff | direct | hybrid | restore", file=sys.stderr)
+        return 2
+
+    label = MUX_LABEL[target]
+    if not getattr(args, "yes", False) and not ask_yes_no(
+            "切换显卡模式",
+            f"将把显卡模式改为「{label}」。\n\n"
+            f"这是 BIOS 级硬件通路切换，必须重启才生效。\n"
+            f"变量会先自动备份，可用 `jlpower mux restore` 回退。\n\n继续？"):
+        return 1
+
+    res = cli.set_mux(target)
+    if not res or not res.get("ok"):
+        detail = (res or {}).get("step", {}).get("detail", "未知错误")
+        print(f"失败：{detail}", file=sys.stderr)
+        return 1
+    print(f"✓ 已写入：{res['step'].get('detail', '')}")
+
+    reboot = False if getattr(args, "yes", False) else ask_yes_no("重启", f"变量已写入，重启后进入「{label}」。\n现在重启？")
+    if reboot:
+        subprocess.run(["systemctl", "reboot"], check=False)
+    else:
+        print("稍后手动重启即可生效。")
+    return 0
+
+
+HISTORY = "/var/lib/jlpower/history.jsonl"
+
+
+def cmd_history(args) -> int:
+    import json as _json, time as _time
+    try:
+        with open(HISTORY, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError as exc:
+        print(f"读不到历史文件 {HISTORY}: {exc}", file=sys.stderr)
+        return 1
+    rows = []
+    for ln in lines:
+        try:
+            d = _json.loads(ln)
+        except _json.JSONDecodeError:
+            continue
+        rows.append(d)
+    if args.hours:
+        cutoff = _time.strftime("%Y-%m-%dT%H:%M:%S",
+                                _time.localtime(_time.time() - args.hours * 3600))
+        rows = [r for r in rows if r.get("t", "") >= cutoff]
+    if not rows:
+        print("没有记录。守护进程每分钟采样一次，稍后再看。")
+        return 0
+    if getattr(args, "json", False):
+        print(_json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+
+    def stat(key):
+        vals = [r[key] for r in rows if r.get(key) is not None]
+        return (sum(vals) / len(vals), min(vals), max(vals)) if vals else None
+
+    print(f"{'时间':<20}{'档位':<10}{'EC':<6}{'电源':<6}{'CPU':>8}{'dGPU':>8}{'Tctl':>7}{'MHz':>7}")
+    for r in (rows[-args.tail:] if args.tail > 0 else []):
+        print(f"{r.get('t',''):<20}{str(r.get('profile',''))[:9]:<10}"
+              f"{str(r.get('ec',''))[:5]:<6}{'插电' if r.get('ac') else '电池':<6}"
+              f"{(f"{r['cpu_w']:.1f}W" if r.get('cpu_w') is not None else '-'):>8}"
+              f"{(f"{r['dgpu_w']:.1f}W" if r.get('dgpu_w') is not None else '-'):>8}"
+              f"{(f"{r['tctl']:.0f}℃" if r.get('tctl') is not None else '-'):>7}"
+              f"{(str(r.get('mhz','-'))):>7}")
+    print()
+    print(f"共 {len(rows)} 条  区间 {rows[0].get('t')} → {rows[-1].get('t')}")
+    for key, label, unit in (("cpu_w", "CPU 功耗", "W"), ("dgpu_w", "独显功耗", "W"),
+                             ("tctl", "温度", "℃")):
+        st = stat(key)
+        if st:
+            print(f"  {label}: 平均 {st[0]:.1f}{unit}  最低 {st[1]:.1f}  最高 {st[2]:.1f}")
+    return 0
+
+
+def cmd_fan(cli, args) -> int:
+    v = str(args.value).strip().lower()
+    st = cli.status()
+    fan = st.get("fans") or {}
+    ec = st.get("ec") or {}
+    mode = (ec.get("mode") or {})
+    if v in ("show", ""):
+        print(f"EC 档位   {_fmt_ec_mode(mode)}")
+        print(f"CPU 风扇  {fan.get('cpu', '—')} RPM   挡位 {fan.get('level_cpu', '—')}")
+        print(f"GPU 风扇  {fan.get('gpu', '—')} RPM   挡位 {fan.get('level_gpu', '—')}")
+        print(f"温度      Tctl {st.get('thermals', {}).get('cpu_Tctl', '—')}℃")
+        print()
+        print("用法: jlpower fan quiet | normal | max | auto")
+        print("  quiet   办公档 + 静音位（约 3100 RPM）")
+        print("  normal  均衡档（约 3700 RPM）")
+        print("  max     狂暴档（约 4600 RPM，同时提高独显 TGP）")
+        print("  auto    静音位复位，性能档交还物理键")
+        print("  切换后约 15~20 秒风扇才稳定（惯性大）")
+        return 0
+    if v == "auto":
+        res = cli.set_fan("auto")
+        if not res.get("ok"):
+            print(f"✗ 操作失败：{res.get('error') or res}", file=sys.stderr)
+            return 1
+        print(res.get("detail") or "风扇静音位已复位（按一次物理键恢复性能档同步）")
+        return 0
+    if v not in ("quiet", "normal", "max"):
+        print("参数错误：quiet | normal | max | auto | show", file=sys.stderr)
+        return 2
+    res = cli.set_fan(v)
+    if not res.get("ok"):
+        print(f"✗ 切换失败：{res.get('error') or res}", file=sys.stderr)
+        return 1
+    rpm = {"quiet": 3100, "normal": 3700, "max": 4600}[v]
+    print(f"风扇已切到 {v} 档（约 {rpm} RPM），15~20 秒后稳定")
+    print("注意：这会覆盖物理键档位，按一次物理键即可恢复同步")
+    return 0
+
+
+def cmd_selftest(cli) -> int:
+    checks: list[tuple[bool, str, str]] = []
+
+    def add(ok: bool, name: str, detail: str = "") -> None:
+        checks.append((ok, name, detail))
+
+    # daemon
+    try:
+        st = cli.status()
+        add(True, "daemon 连通", str(st.get("profile")))
+    except DaemonUnavailable as exc:
+        add(False, "daemon 连通", str(exc))
+        st = {}
+
+    if st:
+        ec = st.get("ec") or {}
+        add(bool(ec.get("available")), "EC 通道", str(ec.get("error") or ""))
+        mode = ec.get("mode") or {}
+        add(mode.get("value") is not None, "EC 模式可读",
+            _fmt_ec_mode(mode) if mode else "")
+        add(ec.get("perf_owner") is not None, "性能档归属",
+            "物理键" if (ec.get("perf_owner") == "key") else "软件")
+        add(bool(st.get("mux")), "MUX 状态", str(st.get("mux")))
+        snaps = st.get("mux_snapshots") or []
+        # 混合模式在本机不稳定（docs/02 事故 5），默认不再依赖 MUX 切换。
+        # 没有快照属于正常状态，标成"中性"而不是失败。
+        if snaps:
+            diffs = st.get("mux_diff_positions") or []
+            ready = len(snaps) >= 2 and bool(diffs)
+            add(ready, "MUX 快照",
+                f"{snaps} 差异 {diffs}" if ready else f"仅 {snaps}（需在两种模式下各采一次）")
+            add(ready or bool(st.get("mux_verified")), "MUX 可切换",
+                "快照驱动" if ready else ("单字节已标定" if st.get("mux_verified") else "快照不完整"))
+        else:
+            add(None, "MUX 快照", "未标定（混合模式已弃用，可不管）")
+            add(None, "MUX 可切换", "需要时 jlpower mux snapshot 重新标定")
+        r = st.get("ryzenadj") or {}
+        add(bool(r.get("installed")), "ryzenadj", "已安装" if r.get("installed") else "缺失")
+        add(True, "CO 归属", "见配置 [cpu] co_owner")
+
+    # 文件与配置
+    import os
+    add(os.path.exists("/usr/lib/systemd/system-sleep/50-jlpower-resume.sh"),
+        "唤醒重放 hook", "/usr/lib/systemd/system-sleep/")
+    add(os.path.exists("/usr/share/fish/vendor_completions.d/jlpower.fish"), "fish 补全", "")
+    add(os.path.exists("/usr/share/bash-completion/completions/jlpower"), "bash 补全", "")
+    add(os.path.exists("/usr/share/zsh/site-functions/_jlpower"), "zsh 补全", "")
+    add(True if os.path.exists("/etc/cmdline.d/powersave.conf") else None, "内核参数",
+        "cmdline.d 已配置" if os.path.isdir("/etc/cmdline.d") else "无")
+
+    print("jlpower 自检\n")
+    bad = 0
+    for ok, name, detail in checks:
+        mark = "✓" if ok else ("–" if ok is None else "✗")
+        print(f"  {mark} {name:<16} {detail}")
+        if ok is False:
+            bad += 1
+    print(f"\n{'全部通过' if bad == 0 else f'{bad} 项异常'}")
+    return 0 if bad == 0 else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="jlpower", description="蛟龙16 Pro 场景化功耗控制")
+    ap.add_argument("--json", action="store_true", help="输出 JSON")
+    ap.add_argument("-y", "--yes", action="store_true", help="跳过交互确认")
+    sub = ap.add_subparsers(dest="cmd")
+
+    sub.add_parser("status", help="显示当前状态")
+    sub.add_parser("list", help="列出档位")
+    sub.add_parser("auto", help="按插电状态自动选档")
+    p_restore = sub.add_parser("restore", help="回到出厂安全状态")
+    p_restore.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="跳过交互确认")
+    sub.add_parser("reload", help="重新加载配置")
+    sub.add_parser("selftest", help="一键自检所有通道")
+    p_fan = sub.add_parser("fan", help="手动风扇控制")
+    p_fan.add_argument("value", nargs="?", default="show",
+                       help="quiet | normal | max | auto | show")
+    p_hist = sub.add_parser("history", help="查看功耗/温度历史")
+    p_hist.add_argument("--hours", type=int, default=24, help="只看最近 N 小时")
+    p_hist.add_argument("--tail", type=int, default=20, help="打印最后 N 条")
+    p_hist.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_prof = sub.add_parser("profile", help="切换到指定档位")
+    p_prof.add_argument("name")
+
+    p_mux = sub.add_parser("mux", help="显卡模式 direct/hybrid/restore/status")
+    p_mux.add_argument("mode", nargs="?", default="status")
+    p_mux.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="跳过交互确认")
+
+    for s in SHORTCUTS:
+        sub.add_parser(s, help=f"切到 {s} 档")
+
+    args = ap.parse_args(argv)
+
+    try:
+        cli = Client()
+        return dispatch(cli, args)
+    except DaemonUnavailable as exc:
+        if args.cmd in (None, "status"):
+            st = _local_status()
+            if st:
+                print("（daemon 未运行，以下为只读状态）\n", file=sys.stderr)
+                print_status(st, args.json)
+                return 0
+        print(f"jlpowerd 未运行：{exc}", file=sys.stderr)
+        print("启动：sudo systemctl start jlpowerd", file=sys.stderr)
+        return 3
+
+
+def _local_status():
+    """不经过 daemon，直接读 sysfs 拼一份只读状态。"""
+    try:
+        from jlpower.core import load_config, setup_logging
+        from jlpower.engine import Engine
+        setup_logging(None, quiet=True)
+        return Engine(load_config()).status()
+    except Exception as exc:  # noqa: BLE001
+        print(f"（本地只读失败：{exc}）", file=sys.stderr)
+        return None
+
+
+def dispatch(cli: Client, args) -> int:
+    if args.cmd in (None, "status"):
+        print_status(cli.status(), args.json)
+        return 0
+
+    if args.cmd == "list":
+        for p in cli.status().get("profiles", []):
+            print(f"{p['name']:<9} {p['label']:<10} {p.get('desc', '')}")
+        return 0
+
+    if args.cmd == "mux":
+        return cmd_mux(cli, args)
+
+    if args.cmd == "auto":
+        res = cli.auto()
+        print_result(res, args.json)
+        _apply_refresh(res, quiet=args.json)
+        return 0 if res.get("ok") and not res.get("error") else 1
+    if args.cmd == "restore":
+        if not getattr(args, "yes", False) and not ask_yes_no("jlpower", "把所有功耗设置恢复出厂默认？（不改显卡模式）"):
+            return 1
+        res = cli.restore()
+        print_result(res, args.json)
+        _apply_refresh(res, quiet=args.json)
+        return 0 if res.get("ok") and not res.get("error") else 1
+    if args.cmd == "fan":
+        return cmd_fan(cli, args)
+    if args.cmd == "selftest":
+        return cmd_selftest(cli)
+    if args.cmd == "history":
+        return cmd_history(args)
+    if args.cmd == "reload":
+        res = cli.reload()
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    name = args.name if args.cmd == "profile" else args.cmd
+    res = cli.set_profile(name)
+    print_result(res, args.json)
+    _apply_refresh(res, quiet=args.json)
+    return 0 if res.get("ok") and not res.get("error") else 1
+
+
+def _useragent_active() -> bool:
+    try:
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "NameHasOwner",
+            GLib.Variant("(s)", ("org.jlpower.User",)),
+            GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 1000, None,
+        )
+        return bool(res.unpack()[0])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _apply_refresh(res: dict | None, quiet: bool = False) -> None:
+    """刷新率必须在用户会话里切，daemon 做不了；若 jlpower-user 在跑则由它统一处理。"""
+    hz = (res or {}).get("refresh_hz")
+    if not hz:
+        return
+    if _useragent_active():
+        if not quiet:
+            print(f"   ✓ 显示={hz}Hz  由会话转发器同步")
+        return
+    ok, msg = jl_display.set_refresh(int(hz))
+    if not quiet:
+        mark = "✓" if ok else "✗"
+        print(f"   {mark} 显示={hz}Hz  {msg}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

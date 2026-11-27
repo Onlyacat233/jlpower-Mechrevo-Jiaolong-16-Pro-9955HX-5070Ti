@@ -1,0 +1,15 @@
+# jlpower-top —— 各部件功耗实时 TUI（jlpower 自动生成）
+_jlpower_top() {
+    local cur prev words cword
+    _init_completion || return
+    local subs=""
+    local opts="--interval --once --preview --rows --cols --help"
+    if [[ $cword -le 1 ]]; then
+        COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
+        return
+    fi
+    case "${words[1]}" in
+        *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
+    esac
+}
+complete -F _jlpower_top jlpower-top

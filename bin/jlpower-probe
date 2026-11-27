@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""jlpower-probe —— 能力探测（只读，除加载 acpi_call 外不写任何东西）。
+
+用法：
+  sudo jlpower-probe            # 人类可读
+  sudo jlpower-probe --json     # 机器可读，同时存到 /var/lib/jlpower/probe.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def _bootstrap() -> None:
+    here = os.path.dirname(os.path.realpath(__file__))
+    for cand in (os.environ.get("JLPOWER_LIB"),
+                 os.path.join(here, "..", "lib"),
+                 "/usr/lib/jlpower"):
+        if cand and os.path.isdir(os.path.join(cand, "jlpower")):
+            sys.path.insert(0, os.path.abspath(cand))
+            return
+
+
+_bootstrap()
+
+from jlpower.core import load_config, read_text  # noqa: E402
+
+REGS = {
+    0x0751: "性能模式 (A0 办公 / 20 均衡 / 30 狂暴)",
+    0x0728: "静音位 (01 静音 / 00 高能)",
+    0x0741: "软件接管位 (bit0=1 会屏蔽物理键，默认 0x80 不碰)",
+    0x075B: "CPU 风扇挡位",
+    0x075C: "GPU 风扇挡位",
+    0x0464: "CPU 转速高字节",
+    0x0465: "CPU 转速低字节",
+    0x046B: "GPU 转速低字节",
+    0x046C: "GPU 转速高字节",
+    0x0744: "CTGP offset",
+}
+
+# 常见 ACPI 命名空间猜测（本机资料指向 \_SB.INOU.ECRR）
+METHOD_CANDIDATES = [
+    "\\_SB.INOU",
+    "\\_SB.INOU0",
+    "\\_SB.PCI0.LPC0.INOU",
+    "\\_SB.EC0",
+    "\\_SB.PCI0.LPC0.EC0",
+    "\\_SB.PCI0.LPCB.EC0",
+    "\\EC0",
+]
+
+
+def sh(cmd: list[str], timeout: int = 20) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"<失败: {exc}>"
+
+
+def acpi_call_ready() -> tuple[bool, str]:
+    if os.path.exists("/proc/acpi/call"):
+        return True, "已加载"
+    out = sh(["modprobe", "acpi_call"])
+    if os.path.exists("/proc/acpi/call"):
+        return True, "本次已加载"
+    return False, out.strip() or "modprobe 失败"
+
+
+_EC_LOCK = "/run/jlpower/ec.lock"
+
+
+def acpi_invoke(call: str) -> str:
+    import fcntl
+    try:
+        os.makedirs(os.path.dirname(_EC_LOCK), exist_ok=True)
+        with open(_EC_LOCK, "w", encoding="utf-8") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                with open("/proc/acpi/call", "w", encoding="utf-8") as fh:
+                    fh.write(call)
+                return read_text("/proc/acpi/call")
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+    except OSError as exc:
+        return f"<错误 {exc}>"
+
+
+def dsdt_device_names() -> list[str]:
+    """从 DSDT 反编译结果里找含 ECRR 方法的设备名。"""
+    if not (shutil.which("acpidump") and shutil.which("iasl")):
+        return []
+    tmpd = tempfile.mkdtemp(prefix="jlp-dsdt-")
+    try:
+        dat = os.path.join(tmpd, "dsdt.dat")
+        if "ACPI" not in sh(["acpidump", "-n", "DSDT", "-b", dat], timeout=30):
+            pass
+        if not os.path.exists(dat):
+            return []
+        sh(["iasl", "-d", dat], timeout=60)
+        dsl = os.path.splitext(dat)[0] + ".dsl"
+        if not os.path.exists(dsl):
+            return []
+        try:
+            text = read_text(dsl)
+        except OSError:
+            return []
+        names: list[str] = []
+        for m in re.finditer(r"Method\s*\(\s*ECRR", text):
+            head = text[:m.start()]
+            devs = list(re.finditer(r"Device\s*\(\s*([A-Z0-9_]{4})\s*\)", head))
+            if devs:
+                names.append(devs[-1].group(1))
+        return sorted(set(names))
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+
+def discover_ec() -> dict:
+    ok, msg = acpi_call_ready()
+    out: dict = {"acpi_call": ok, "acpi_call_msg": msg, "candidates": []}
+    if not ok:
+        return out
+
+    names = [c for c in METHOD_CANDIDATES]
+    for dev in dsdt_device_names():
+        for prefix in ("\\_SB.", "\\_SB.PCI0.", "\\_SB.PCI0.LPC0."):
+            cand = prefix + dev
+            if cand not in names:
+                names.append(cand)
+
+    good = None
+    for base in names:
+        raw = acpi_invoke(f"{base}.ECRR 0x0751")
+        val = _parse(raw)
+        plausible = val is not None and 0 <= val <= 0xFF
+        out["candidates"].append({"path": base, "raw": raw.strip(), "value": val})
+        if plausible and good is None:
+            # 再验证一个寄存器，避免误判
+            raw2 = acpi_invoke(f"{base}.ECRR 0x0728")
+            v2 = _parse(raw2)
+            if v2 is not None and v2 <= 0xFF:
+                good = base
+                break
+    out["method"] = good
+    if good:
+        regs = {}
+        for addr, desc in REGS.items():
+            v = _parse(acpi_invoke(f"{good}.ECRR 0x{addr:04X}"))
+            regs[f"0x{addr:04X}"] = {"value": v, "desc": desc}
+        out["registers"] = regs
+
+        def rpm(base_addr: int, big: bool) -> int | None:
+            hi = _parse(acpi_invoke(f"{good}.ECRR 0x{base_addr:04X}"))
+            lo = _parse(acpi_invoke(f"{good}.ECRR 0x{base_addr + 1:04X}"))
+            if hi is None or lo is None:
+                return None
+            return (hi << 8 | lo) if big else (lo << 8 | hi)
+
+        out["fan_rpm"] = {"cpu": rpm(0x0464, True), "gpu": rpm(0x046B, False)}
+    return out
+
+
+def _parse(raw: str) -> int | None:
+    t = (raw or "").replace("\x00", "").strip().strip('"').strip()
+    if not t or t.lower().startswith("error"):
+        return None
+    m = re.search(r"0[xX]([0-9a-fA-F]+)", t)
+    if m:
+        return int(m.group(1), 16)
+    m = re.search(r"-?\d+", t)
+    return int(m.group(0)) if m else None
+
+
+def probe() -> dict:
+    cfg = load_config()
+    r: dict = {}
+    r["system"] = {
+        "vendor": _safe("/sys/class/dmi/id/sys_vendor"),
+        "product": _safe("/sys/class/dmi/id/product_name"),
+        "board": _safe("/sys/class/dmi/id/board_name"),
+        "bios": _safe("/sys/class/dmi/id/bios_version"),
+        "bios_date": _safe("/sys/class/dmi/id/bios_date"),
+        "kernel": os.uname().release,
+    }
+
+    # -- MUX --------------------------------------------------------------
+    mux = {"var": "", "size": 0, "byte_0x66": None, "edp_owner": None, "verdict": "unknown"}
+    import glob as _glob
+    pat = cfg.get("mux.var_glob", "")
+    found = _glob.glob(pat) if pat else []
+    if found:
+        mux["var"] = found[0]
+        try:
+            with open(found[0], "rb") as fh:
+                data = fh.read()
+            mux["size"] = len(data)
+            off = int(cfg.get("mux.offset", 0x66))
+            mux["configured_offset"] = off
+            mux["verified"] = bool(cfg.get("mux.verified", False))
+            if len(data) > off:
+                mux["byte_0x66"] = data[off]
+            mux["candidates"] = {f"0x{i:02X}": data[i] for i in (0x62, 0x66, 0x6A) if len(data) > i}
+        except OSError as exc:
+            mux["error"] = str(exc)
+    for conn in _glob.glob("/sys/class/drm/card*-eDP-*"):
+        try:
+            if read_text(f"{conn}/status") != "connected":
+                continue
+            dev = os.path.realpath(f"{conn}/device")
+            mux["edp_owner"] = "nvidia" if "01:00.0" in dev else ("igpu" if "06:00.0" in dev else dev)
+        except OSError:
+            continue
+    if mux["byte_0x66"] is not None:
+        mux["verdict"] = "direct" if mux["byte_0x66"] == int(cfg.get("mux.direct", 1)) else "hybrid"
+    r["mux"] = mux
+
+    # -- EC ---------------------------------------------------------------
+    r["ec"] = discover_ec()
+
+    # -- CPU --------------------------------------------------------------
+    epp = []
+    policies = sorted(_glob.glob("/sys/devices/system/cpu/cpufreq/policy*"))
+    if policies:
+        for pol in policies:
+            try:
+                epp.append(read_text(f"{pol}/energy_performance_preference"))
+            except OSError:
+                pass
+    r["cpu"] = {
+        "model": next((l.split(":", 1)[1].strip() for l in read_text("/proc/cpuinfo").splitlines()
+                       if l.startswith("model name")), ""),
+        "policies": len(policies),
+        "scaling_driver": _safe(f"{policies[0]}/scaling_driver") if policies else "",
+        "epp": sorted(set(epp)),
+        "epp_choices": _safe(f"{policies[0]}/energy_performance_available_preferences") if policies else "",
+        "boost": _safe("/sys/devices/system/cpu/cpufreq/boost"),
+        "ryzenadj": "有" if shutil.which("ryzenadj") else "无",
+    }
+    if shutil.which("ryzenadj"):
+        r["cpu"]["ryzenadj_info"] = sh(["ryzenadj", "-i"], timeout=25).strip()[:1500]
+
+    # -- GPU --------------------------------------------------------------
+    gpu: dict = {"nvidia_smi": "无"}
+    if shutil.which("nvidia-smi"):
+        gpu["nvidia_smi"] = sh(["nvidia-smi", "--query-gpu=name,power.draw,power.limit,"
+                                "power.max_limit,temperature.gpu", "--format=csv,noheader"], 15).strip()
+    ctgp = []
+    for root in ("/sys/devices/platform", "/sys/bus/platform/devices"):
+        ctgp += _glob.glob(f"{root}/*/ctgp_offset")
+    gpu["ctgp_path"] = ctgp[0] if ctgp else None
+    gpu["ctgp_value"] = _safe(ctgp[0]) if ctgp else None
+    gpu["power_state"] = _safe("/sys/bus/pci/devices/0000:01:00.0/power_state")
+    gpu["powerd"] = sh(["systemctl", "is-active", cfg.get("gpu.powerd_service",
+                                                           "nvidia-powerd.service")]).strip()
+    gpu["dyn_pm"] = next((l for l in sh(["grep", "DynamicPowerManagement", "/proc/driver/nvidia/params"]).splitlines()), "")
+    gpu["uniwill_module"] = "已加载" if "uniwill" in sh(["lsmod"]) else "未加载"
+    r["gpu"] = gpu
+
+    # -- 其它 -------------------------------------------------------------
+    r["tlp"] = {"active": sh(["systemctl", "is-active", "tlp"]).strip(),
+                "enabled": sh(["systemctl", "is-enabled", "tlp"]).strip()}
+    r["daemon"] = {"active": sh(["systemctl", "is-active", "jlpowerd"]).strip()}
+    return r
+
+
+def _safe(path: str) -> str:
+    try:
+        return read_text(path)
+    except OSError:
+        return ""
+
+
+def human(r: dict) -> str:
+    L = []
+    s = r["system"]
+    L.append(f"机型     {s['vendor']} {s['product']}  ({s['board']})")
+    L.append(f"BIOS     {s['bios']}  {s['bios_date']}   kernel {s['kernel']}")
+    L.append("")
+
+    m = r["mux"]
+    off = m.get("configured_offset", 0x66)
+    L.append(f"[MUX] 变量 {m['var'] or '未找到'}")
+    L.append(f"      size={m['size']}  file[0x{off:02X}]=0x{m['byte_0x66']:02X}"
+             if m["byte_0x66"] is not None else f"      file[0x{off:02X}] 读不到")
+    L.append(f"      内屏在 {m['edp_owner']}  → 变量判定 {m['verdict']}")
+    if m["byte_0x66"] is not None and m["edp_owner"]:
+        actual = "direct" if m["edp_owner"] == "nvidia" else "hybrid"
+        same = "一致" if actual == m["verdict"] else "不一致（改过但没重启？）"
+        L.append(f"      生效模式 {actual}，与变量{same}")
+    L.append("")
+
+    e = r["ec"]
+    L.append(f"[EC] acpi_call: {e.get('acpi_call')} ({e.get('acpi_call_msg')})")
+    wt = r.get("write_test")
+    if wt:
+        L.append(f"      写测试: {'✓ ' if wt['ok'] else '✗ '}{wt['detail']}")
+    if e.get("method"):
+        L.append(f"     方法路径 {e['method']}.ECRR / .ECRW  ✓")
+        regs = e.get("registers", {})
+        for addr, info in regs.items():
+            v = info["value"]
+            vs = f"0x{v:02X}" if v is not None else "读失败"
+            L.append(f"      {addr} = {vs:<6} {info['desc']}")
+        rpm = e.get("fan_rpm") or {}
+        L.append(f"      风扇 RPM: CPU={rpm.get('cpu')}  GPU={rpm.get('gpu')}")
+    else:
+        L.append("     未找到可用 ECRR 方法，候选结果：")
+        for c in e.get("candidates", [])[:6]:
+            L.append(f"      {c['path']:<28} -> {c['raw'] or c['value']}")
+    L.append("")
+
+    c = r["cpu"]
+    L.append(f"[CPU] {c['model']}  policy={c['policies']}  driver={c['scaling_driver']}")
+    L.append(f"      EPP={','.join(c['epp'])}  可选={c['epp_choices']}")
+    L.append(f"      boost={c['boost']}   ryzenadj={c['ryzenadj']}")
+    if c.get("ryzenadj_info"):
+        for line in c["ryzenadj_info"].splitlines()[:12]:
+            L.append(f"      {line}")
+    L.append("")
+
+    g = r["gpu"]
+    L.append(f"[GPU] {g['nvidia_smi']}")
+    L.append(f"      ctgp_offset: {g['ctgp_path'] or '无'}  value={g['ctgp_value']}")
+    L.append(f"      power_state={g['power_state']}  nvidia-powerd={g['powerd']}")
+    L.append(f"      uniwill-laptop={g['uniwill_module']}")
+    if g.get("dyn_pm"):
+        L.append(f"      {g['dyn_pm'].strip()}")
+    L.append("")
+    L.append(f"[服务] tlp active={r['tlp']['active']} enabled={r['tlp']['enabled']}")
+    L.append(f"       jlpowerd active={r['daemon']['active']}")
+    return "\n".join(L)
+
+
+def write_test(ec: dict) -> dict:
+    """最安全的写测试：把当前值原样写回去，不改变任何状态。
+
+    只验证 ECRW 方法存在且被 EC 接受，不验证语义。
+    """
+    out = {"performed": False, "ok": False, "detail": ""}
+    method = ec.get("method")
+    if not method:
+        out["detail"] = "EC 方法未找到，跳过"
+        return out
+    addr = 0x0751
+    before = _parse(acpi_invoke(f"{method}.ECRR 0x{addr:04X}"))
+    if before is None:
+        out["detail"] = "读基线失败"
+        return out
+    out["performed"] = True
+    raw = acpi_invoke(f"{method}.ECRW 0x{addr:04X} 0x{before:02X}")
+    after = _parse(acpi_invoke(f"{method}.ECRR 0x{addr:04X}"))
+    out["before"] = before
+    out["write_raw"] = raw.strip()
+    out["after"] = after
+    out["mode"] = "safe"
+    if after == before:
+        out["ok"] = True
+        out["detail"] = (f"原值 0x{before:02X} 写回，读回一致；"
+                         f"ECRW 返回 {out.get('write_raw','?')}（该返回值不可靠，以读回为准）")
+    else:
+        after_s = f"0x{after:02X}" if after is not None else "None"
+        out["detail"] = f"写回后读回 {after_s} ≠ 原值 0x{before:02X}"
+    return out
+
+
+def write_test_real(ec: dict) -> dict:
+    """真正改变一次状态再恢复：唯一能证明“写进去了”的办法。
+
+    把 0x0751 切到另一个已知模式，读回确认变化，再切回原值。
+    全程不超过几秒，风扇曲线可能瞬间变一下，可逆。
+    """
+    out = {"performed": False, "ok": False, "detail": "", "mode": "real"}
+    method = ec.get("method")
+    if not method:
+        out["detail"] = "EC 方法未找到，跳过"
+        return out
+    addr = 0x0751
+    orig = _parse(acpi_invoke(f"{method}.ECRR 0x{addr:04X}"))
+    if orig is None:
+        out["detail"] = "读基线失败"
+        return out
+    target = 0x00 if orig != 0x00 else 0xA0
+    out["performed"] = True
+    out["orig"], out["target"] = orig, target
+
+    acpi_invoke(f"{method}.ECRW 0x{addr:04X} 0x{target:02X}")
+    changed = _parse(acpi_invoke(f"{method}.ECRR 0x{addr:04X}"))
+    out["after_write"] = changed
+
+    for _ in range(3):
+        acpi_invoke(f"{method}.ECRW 0x{addr:04X} 0x{orig:02X}")
+        restored = _parse(acpi_invoke(f"{method}.ECRR 0x{addr:04X}"))
+        if restored == orig:
+            break
+    out["restored"] = restored
+
+    if changed == target and restored == orig:
+        out["ok"] = True
+        out["detail"] = (f"写 0x{target:02X} 后读回 0x{changed:02X}，"
+                         f"再写回 0x{orig:02X} 读回 0x{restored:02X} → 写通道确实生效")
+    elif changed == orig and restored == orig:
+        out["detail"] = (f"两次写 0x{target:02X} 后读回仍是 0x{orig:02X} → "
+                         f"EC 拒绝写入（可能有写保护位或需要控制中心握手）")
+    else:
+        ch_s = f"0x{changed:02X}" if changed is not None else "None"
+        rs_s = f"0x{restored:02X}" if restored is not None else "None"
+        warn = "（⚠ EC 未恢复原值，请按一次物理性能键恢复）" if restored != orig else ""
+        out["detail"] = f"状态异常：写入后 {ch_s}，恢复后 {rs_s}{warn}"
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="jlpower-probe")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--write-test", nargs="?", const="safe", choices=("safe", "real"),
+                    help="safe=写回原值(不改状态但证明不了生效)；real=真切换一次再恢复")
+    args = ap.parse_args(argv)
+
+    if os.geteuid() != 0:
+        print("需要 root（要加载 acpi_call、读 DSDT）", file=sys.stderr)
+        return 1
+
+    from jlpower.core import hardware_check
+    _ok, _msg = hardware_check(load_config())
+    if not _ok:
+        print(f"拒绝执行——{_msg}", file=sys.stderr)
+        return 2
+
+    r = probe()
+    if args.write_test:
+        r["write_test"] = (write_test_real(r.get("ec", {})) if args.write_test == "real"
+                           else write_test(r.get("ec", {})))
+    if args.json:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+    else:
+        print(human(r))
+
+    try:
+        out = "/var/lib/jlpower/probe.json"
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(r, fh, ensure_ascii=False, indent=1)
+        if not args.json:
+            print(f"\n完整结果已写入 {out}")
+    except OSError:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

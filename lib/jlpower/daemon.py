@@ -1,0 +1,488 @@
+"""jlpowerd —— 系统 D-Bus 守护进程。
+
+职责：
+  * 唯一写者：所有 EC / CPU / GPU / MUX 写入都经这里
+  * 监听插拔电，自动切档
+  * 通过 org.jlpower 暴露方法给 CLI / 托盘 / KWin 快捷键
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import time
+from typing import Any
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+from .core import Config, hardware_check, load_config, log, setup_logging, state_dir  # noqa: E402
+from .engine import Engine  # noqa: E402
+
+from .iface import BUS_NAME, IFACE, OBJ_PATH, XML  # noqa: E402
+
+
+class Daemon:
+    def __init__(self, etc: str | None = None):
+        self.etc = etc
+        self.cfg: Config = load_config(etc)
+        log_file = self.cfg.get("general.log_file", "/var/log/jlpower.log")
+        setup_logging(log_file)
+        self.engine = Engine(self.cfg)
+        self.node = Gio.DBusNodeInfo.new_for_xml(XML)
+        self.conn: Gio.DBusConnection | None = None
+        self.loop = GLib.MainLoop()
+        self._last_ac: bool | None = None
+        self._ac_candidate: bool | None = None
+        self._ac_streak = 0
+        self._last_ec_mode: int | None = None
+        self._last_epp_err: str = ""
+        self._hot_streak = 0
+        self._cool_streak = 0
+        self._thermal_prev_profile: str | None = None
+        self._thermal_prev_auto: bool = False
+        self._hist_e: int | None = None
+        self._hist_t: float = 0.0
+
+    # ------------------------------------------------------------ bus ------
+    def _publish(self, obj: dict[str, Any], signal: str = "ProfileChanged",
+                 trigger: str = "manual") -> str:
+        if isinstance(obj, dict) and "trigger" not in obj:
+            obj = {**obj, "trigger": trigger}
+        if self.conn is not None and not signal.startswith("__"):
+            self.conn.emit_signal(None, OBJ_PATH, IFACE, signal,
+                                  GLib.Variant("(s)", (json.dumps(obj, ensure_ascii=False),)))
+        return json.dumps(obj, ensure_ascii=False)
+
+    def _on_bus_acquired(self, conn: Gio.DBusConnection, name: str) -> None:
+        self.conn = conn
+        conn.register_object(OBJ_PATH, self.node.interfaces[0], self._on_method, None, None)
+        log().info("D-Bus 已注册：%s %s", BUS_NAME, OBJ_PATH)
+
+    def _on_name_lost(self, conn, name: str) -> None:
+        log().error("拿不到总线名 %s，退出", name)
+        self.loop.quit()
+
+    # --------------------------------------------------------- methods -----
+    def _on_method(self, conn, sender, path, iface, method, params, invocation) -> None:
+        try:
+            args = params.unpack()
+        except Exception:  # noqa: BLE001
+            args = ()
+        try:
+            out = self._dispatch(method, args)
+            invocation.return_value(GLib.Variant("(s)", (out,)))
+        except Exception as exc:  # noqa: BLE001
+            log().exception("方法 %s 失败", method)
+            err = json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                             ensure_ascii=False)
+            try:
+                invocation.return_value(GLib.Variant("(s)", (err,)))
+            except Exception:  # noqa: BLE001
+                invocation.return_dbus_error("org.jlpower.Error", str(exc))
+
+    def _dispatch(self, method: str, args: tuple) -> str:
+        if method == "SetProfile":
+            self._thermal_prev_profile = None
+            self._thermal_prev_auto = False
+            self._cool_streak = 0
+            res = self.engine.apply(str(args[0]))
+            self._maybe_mux(res)
+            return self._publish(res)
+        if method == "ApplyAuto":
+            self._thermal_prev_profile = None
+            self._thermal_prev_auto = False
+            self._cool_streak = 0
+            res = self.engine.apply_auto()
+            self._maybe_mux(res, trigger="auto")
+            return self._publish(res)
+        if method == "Restore":
+            self._thermal_prev_profile = None
+            self._thermal_prev_auto = False
+            self._cool_streak = 0
+            return self._publish(self.engine.restore())
+        if method == "GetStatus":
+            st = self.engine.status()
+            st["fan_manual"] = None
+            return self._publish(st, signal="__none__")
+        if method == "SetFan":
+            return self.SetFan(str(args[0]))
+        if method == "GetFan":
+            return self.GetFan()
+        if method == "GetMux":
+            return json.dumps({"ok": True, "mux": self.engine.detect.mux_actual()},
+                              ensure_ascii=False)
+        if method == "SetMux":
+            step = self.engine.mux.set_mode(str(args[0]))
+            self.engine.state.mux_actual = self.engine.detect.mux_actual()
+            self.engine.state.save(self.cfg)
+            if step.ok:
+                self.engine.state.mux_pending = ""
+                self.engine.state.save(self.cfg)
+            return self._publish({"ok": step.ok, "step": step.as_dict()}, signal="__none__")
+        if method == "RestoreMux":
+            step = self.engine.mux.restore_latest()
+            return self._publish({"ok": step.ok, "step": step.as_dict()}, signal="__none__")
+        if method == "Reapply":
+            if self.engine.state.auto:
+                res = self.engine.apply_auto()
+                log().info("重放自动档位 %s（唤醒后恢复 SMU/EPP 设置）", res.get("profile"))
+            elif self.engine.state.profile == "restore":
+                res = self.engine.restore()
+                log().info("重放恢复默认状态（唤醒后恢复 SMU/EPP 设置）")
+            else:
+                name = self.engine.state.profile or self.engine.auto_profile()
+                res = self.engine.apply(name)
+                log().info("重放档位 %s（唤醒后恢复 SMU/EPP 设置）", name)
+            return self._publish(res, signal="__none__")
+        if method == "MuxSnapshot":
+            mode = self.engine.detect.mux_actual()
+            step = self.engine.mux.snapshot(mode)
+            return self._publish({"ok": step.ok, "mode": mode, "step": step.as_dict()}, signal="__none__")
+        if method == "MuxDiff":
+            step = self.engine.mux.diff()
+            return self._publish({"ok": step.ok, "step": step.as_dict()}, signal="__none__")
+        if method == "Reload":
+            new_cfg = load_config(self.etc)
+            new_engine = Engine(new_cfg)
+            self.cfg = new_cfg
+            self.engine = new_engine
+            return json.dumps({"ok": True, "profiles": list(self.cfg.profiles)}, ensure_ascii=False)
+        raise KeyError(f"未知方法 {method}")
+
+    def _maybe_mux(self, res: dict[str, Any], trigger: str = "manual") -> None:
+        """profile 要求的 MUX 与当前不一致时，只发信号让 UI 去问，绝不自己写。
+
+        trigger=manual 才会弹；auto（插拔电）和 startup 只记录，避免每次开机/拔电、
+        都提示你重启。
+        """
+        policy = str(self.cfg.get("general.mux_prompt_on", "manual")).lower()
+        if policy == "off":
+            return
+        if trigger != "manual" and policy != "always":
+            return
+        want = res.get("mux_pending") or ""
+        if not want:
+            return
+        current = self.engine.detect.mux_actual()
+        if want == current:
+            return
+        if not self.cfg.get("general.mux_auto_prompt", True):
+            log().info("MUX 需要 %s（当前 %s），自动提示已关闭", want, current)
+            return
+        log().info("请求 UI 确认 MUX 切换：%s -> %s", current, want)
+        if self.conn is not None:
+            self.conn.emit_signal(None, OBJ_PATH, IFACE, "MuxChangePending",
+                                  GLib.Variant("(ss)", (current, want)))
+
+    # ----------------------------------------------------------- ac poll ---
+    def _poll_ac(self) -> bool:
+        try:
+            ac = self.engine.detect.ac_online()
+        except Exception:  # noqa: BLE001
+            return True
+        if self._last_ac is None:
+            self._last_ac = ac
+            return True
+        # 防抖：连续两次采样一致才认，避免开机瞬间误判为"拔电"
+        if ac == self._last_ac:
+            self._ac_candidate = None
+            self._ac_streak = 0
+            return True
+        if ac == self._ac_candidate:
+            self._ac_streak += 1
+        else:
+            self._ac_candidate = ac
+            self._ac_streak = 1
+        if self._ac_streak < 2:
+            log().info("电源状态抖动（候选 %s，第 %d 次），暂不切换",
+                       "插电" if ac else "拔电", self._ac_streak)
+            return True
+        self._last_ac = ac
+        self._ac_candidate = None
+        self._ac_streak = 0
+        if self.cfg.get("general.auto_switch", True):
+            log().info("电源状态变化：%s → 自动应用 %s",
+                       "插电" if ac else "拔电", self.engine.auto_profile())
+            res = self.engine.apply_auto()
+            self._maybe_mux(res, trigger="auto")
+            self._publish(res, trigger="auto")
+        else:
+            log().info("电源状态变化（自动切换已关）")
+        return True
+
+    # -------------------------------------------------- key sync / guard ---
+    def _poll_ec_sync(self) -> bool:
+        """物理键换了 EC 档位 → 自动把 CPU 策略也匹配上（可关）。"""
+        try:
+            if not self.cfg.get("ec.sync_cpu_with_key", True):
+                return True
+            if not self.engine.ec.available:
+                return True
+            cur = self.engine.ec.current_mode()
+            val = cur.get("value")
+            if val is None:
+                return True
+            # 改为每次轮询都校正：即使 EPP 被别的组件改掉，也会被拉回来
+            changed = val != self._last_ec_mode
+            self._last_ec_mode = val
+            epp, reason = self.engine.effective_epp(self.engine.state.profile, val)
+            if not epp:
+                if changed:
+                    log().info("物理键处于 %s (0x%02X)，无对应 EPP 策略（跳过同步）", cur.get("label"), val)
+                return True
+            policies = self.engine.cpu.policies()
+            cur_epp = set()
+            for pol in policies:
+                try:
+                    with open(f"{pol}/energy_performance_preference", encoding="utf-8") as fh:
+                        cur_epp.add(fh.read().strip())
+                except OSError:
+                    pass
+            if cur_epp == {epp}:
+                self._last_epp_err = ""
+                return True                      # 已经一致，不动
+            step = self.engine.cpu.set_epp(epp)
+            if step.ok:
+                self._last_epp_err = ""
+                log().info("EC %s (0x%02X)%s：校正 EPP=%s 成功（来源：%s）",
+                           cur.get("label"), val,
+                           "（档位变化）" if changed else "（EPP 被外部改动）", epp, reason)
+            else:
+                err_key = f"{val}:{epp}:{step.detail}"
+                if err_key != self._last_epp_err:
+                    self._last_epp_err = err_key
+                    log().warning("EC %s (0x%02X)：校正 EPP=%s 失败 %s",
+                                  cur.get("label"), val, epp, step.detail)
+                return True
+            if self.conn is not None and changed and reason == "key":
+                self.conn.emit_signal(None, OBJ_PATH, IFACE, "ProfileChanged",
+                                      GLib.Variant("(s)", (json.dumps({
+                                          "profile": self.engine.state.profile,
+                                          "label": f"物理键 → {cur.get('label')}（EPP={epp}）",
+                                      }, ensure_ascii=False),)))
+        except Exception:  # noqa: BLE001
+            log().exception("物理键同步异常")
+        return True
+
+    def _poll_thermal(self) -> bool:
+        """温度看门狗：持续超阈值自动降档，降温后自动恢复原档位。"""
+        try:
+            if not self.cfg.get("general.thermal_guard", True):
+                return True
+            limit = float(self.cfg.get("general.thermal_limit_c", 95))
+            need = int(self.cfg.get("general.thermal_samples", 3))
+            action = self.cfg.get("general.thermal_action", "silent")
+            t = (self.engine.detect.thermals() or {}).get("cpu_Tctl")
+            if t is None:
+                return True
+            if t >= limit:
+                self._hot_streak += 1
+                self._cool_streak = 0
+                if self._hot_streak >= need and self.engine.state.profile != action:
+                    self._thermal_prev_profile = self.engine.state.profile
+                    self._thermal_prev_auto = self.engine.state.auto
+                    log().warning("Tctl %.1f℃ 连续 %d 次超过 %.0f℃，自动降到 %s 档",
+                                  t, self._hot_streak, limit, action)
+                    res = self.engine.apply(action)
+                    self._publish(res, trigger="thermal")
+                    self._hot_streak = 0
+            else:
+                self._hot_streak = 0
+                if self.engine.state.profile != action:
+                    self._thermal_prev_profile = None
+                    self._thermal_prev_auto = False
+                    self._cool_streak = 0
+                elif self._thermal_prev_profile and t < limit - 10:
+                    self._cool_streak += 1
+                    if self._cool_streak >= max(10, need * 3):
+                        prev = self._thermal_prev_profile
+                        prev_auto = self._thermal_prev_auto
+                        self._thermal_prev_profile = None
+                        self._thermal_prev_auto = False
+                        self._cool_streak = 0
+                        log().info("Tctl %.1f℃ 已回落，恢复热保护前档位 %s", t, prev)
+                        if prev_auto:
+                            res = self.engine.apply_auto()
+                        elif prev == "restore":
+                            res = self.engine.restore()
+                        else:
+                            res = self.engine.apply(prev)
+                        self._publish(res, trigger="thermal")
+                else:
+                    self._cool_streak = 0
+        except Exception:  # noqa: BLE001
+            log().exception("温度看门狗异常")
+        return True
+
+    # --------------------------------------------------------------- fan ---
+    FAN_MODES = {
+        "quiet":  (0xA0, 1),   # EC 办公档 + 静音位
+        "normal": (0x20, 0),
+        "max":    (0x30, 0),
+    }
+
+    def SetFan(self, value) -> str:
+        """按 EC 性能档调风扇：quiet / normal / max / auto。
+
+        为什么不用直接写占空比（0x075B）：实测写入能落地但 EC 完全忽略，
+        那只是状态镜像。真正起作用的是 0x0751 性能档 —— 它换的是整条风扇曲线。
+        风扇惯性大，切换后约 15~20 秒才稳定。
+
+        注意：这会覆盖物理键当前档位；再按一次物理键即可恢复同步。
+        """
+        v = str(value).strip().lower()
+        if v == "auto":
+            s_q = self.engine.ec.set_quiet_boost(0)
+            cur = self.engine.ec.current_mode()
+            c_val = cur.get("value")
+            c_str = f"0x{c_val:02X}" if c_val is not None else "未知"
+            detail = f"静音位已复位；EC 性能档仍为 {cur.get('label', '?')} ({c_str})，按一次物理键恢复同步"
+            if s_q.ok or s_q.skipped:
+                log().info("风扇：%s", detail)
+            else:
+                log().warning("风扇静音位复位失败：%s", s_q.detail)
+            return self._publish({"ok": s_q.ok or s_q.skipped, "fan": "auto",
+                                  "detail": detail, "steps": [s_q.as_dict()]}, signal="__none__")
+        if v not in self.FAN_MODES:
+            raise ValueError(f"未知风扇模式: {v}")
+        perf, quiet = self.FAN_MODES[v]
+        s_p = self.engine.ec.write_reg(0x0751, perf, verify=False)
+        s_q = self.engine.ec.set_quiet_boost(quiet)
+        ok = (s_p.ok or s_p.skipped) and (s_q.ok or s_q.skipped)
+        if ok:
+            log().info("风扇：%s（性能档 0x%02X，静音位 %d）", v, perf, quiet)
+        else:
+            log().warning("风扇 %s 写入失败：perf=%s quiet=%s", v, s_p.detail, s_q.detail)
+        return self._publish({"ok": ok, "fan": v, "perf": f"0x{perf:02X}",
+                              "steps": [s_p.as_dict(), s_q.as_dict()]}, signal="__none__")
+
+    def GetFan(self) -> str:
+        levels = self.engine.ec.fan_level() if self.engine.ec.available else {}
+        return json.dumps({"cpu_rpm": levels.get("cpu"),
+                           "gpu_rpm": levels.get("gpu")},
+                          ensure_ascii=False)
+
+    def _poll_fan_hint(self) -> bool:
+        return True
+
+    # ----------------------------------------------------------- history ---
+    def _poll_history(self) -> bool:
+        """每分钟记一条：功耗/温度/档位/EC 模式，供长期观察与故障回溯。"""
+        if not self.cfg.get("general.history", True):
+            return True
+        try:
+            import time as _t
+            now = _t.time()
+            e = None
+            try:
+                with open("/sys/class/powercap/intel-rapl:0/energy_uj", encoding="utf-8") as fh:
+                    e = int(fh.read())
+            except (OSError, ValueError):
+                pass
+            cpu_w = None
+            if e is not None and self._hist_e is not None and now > self._hist_t:
+                de = e - self._hist_e
+                if de < 0:
+                    de += 65532610987
+                cpu_w = round(de / (now - self._hist_t) / 1e6, 2)
+            self._hist_e, self._hist_t = e, now
+
+            st = self.engine.status()
+            rec = {
+                "t": _t.strftime("%Y-%m-%dT%H:%M:%S"),
+                "profile": st.get("profile"),
+                "ec": ((st.get("ec") or {}).get("mode") or {}).get("label"),
+                "ac": 1 if st.get("ac_online") else 0,
+                "cpu_w": cpu_w,
+                "dgpu_w": (st.get("dgpu") or {}).get("power_w"),
+                "tctl": (st.get("thermals") or {}).get("cpu_Tctl"),
+                "mhz": (st.get("cpu") or {}).get("cur_mhz"),
+                "bat": (st.get("battery") or {}).get("capacity"),
+                "mux": st.get("mux"),
+            }
+            path = str(state_dir(self.cfg) / "history.jsonl")
+            try:
+                if os.path.getsize(path) > 5 << 20:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
+            with open(path, "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001
+            log().exception("写历史失败")
+        return True
+
+    # ------------------------------------------------------------ start ----
+    def run(self) -> int:
+        if os.geteuid() != 0:
+            log().error("jlpowerd 需要 root（要写 sysfs/EFI/EC）")
+            return 1
+
+        ok, msg = hardware_check(self.cfg)
+        if not ok:
+            log().error("拒绝启动——%s", msg)
+            log().error("本程序只针对特定机型，不会在其他机器上做任何写入。"
+                        "如确认无误，把 /etc/jlpower/jlpower.toml 的 [hardware] enforce 改成 false")
+            return 0   # 返回 0 避免 systemd 反复重启
+        Gio.bus_own_name(Gio.BusType.SYSTEM, BUS_NAME, Gio.BusNameOwnerFlags.NONE,
+                         self._on_bus_acquired, None, self._on_name_lost)
+
+        # 启动时先等电源状态稳定，再决定套哪个档（开机瞬间 AC 可能还没就绪）
+        try:
+            prev = self.engine.detect.ac_online()
+            for _ in range(10):
+                time.sleep(1)
+                cur = self.engine.detect.ac_online()
+                if cur == prev and cur is not None:
+                    break
+                prev = cur
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 启动时按当前电源状态应用一次
+        try:
+            res = self.engine.apply_auto()
+            self._last_ac = self.engine.detect.ac_online()
+            log().info("启动应用：%s", res.get("profile"))
+        except Exception:  # noqa: BLE001
+            log().exception("启动时应用 profile 失败")
+
+        interval = int(self.cfg.get("general.poll_ms", 3000))
+        GLib.timeout_add(interval, self._poll_ac)
+        GLib.timeout_add(interval, self._poll_ec_sync)
+        GLib.timeout_add(interval, self._poll_thermal)
+        GLib.timeout_add_seconds(60, self._poll_history)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._quit)
+
+        log().info("jlpowerd 就绪")
+        self.loop.run()
+        return 0
+
+    def _quit(self) -> bool:
+        log().info("收到退出信号")
+        self.loop.quit()
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = argv or sys.argv[1:]
+    etc = None
+    if "--etc" in argv:
+        idx = argv.index("--etc")
+        if idx + 1 >= len(argv):
+            print("错误: --etc 需要指定目录路径", file=sys.stderr)
+            return 2
+        etc = argv[idx + 1]
+    return Daemon(etc).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

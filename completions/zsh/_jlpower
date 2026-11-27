@@ -1,0 +1,48 @@
+#compdef jlpower
+# jlpower —— 蛟龙16 Pro 场景化功耗控制（jlpower 自动生成）
+
+_jlpower() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s -A '-*' \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+    '--json[输出 JSON]' \
+    '--yes[跳过交互确认]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+            'status:显示当前状态'
+            'list:列出所有档位'
+            'auto:按插拔电自动选档'
+            'restore:回到出厂安全状态'
+            'reload:重新加载 /etc/jlpower 配置'
+            'selftest:一键自检所有通道'
+            'fan:风扇档位'
+            'history:查看功耗/温度历史'
+            'profile:切换到指定档位'
+            'mux:显卡模式（独显直连/混合，需重启）'
+            'game:游戏 / 重载档'
+            'ai:AI / 渲染档'
+            'office:插电办公档'
+            'battery:拔电续航档'
+            'silent:夜深静音档'
+            'present:会议 / 演示档'
+        )
+        _describe -t commands "jlpower" subcmds
+        ;;
+    args)
+        case $words[1] in
+        restore) compadd -- --yes ;;
+        fan) compadd -- quiet normal max auto show ;;
+        history) compadd -- --hours --tail --json ;;
+        profile) compadd -- game ai office battery silent present ;;
+        mux) compadd -- status snapshot diff direct hybrid restore --yes ;;
+        esac
+        ;;
+    esac
+}
+
+_jlpower "$@"

@@ -1,0 +1,210 @@
+# jlpower —— 蛟龙16 Pro 场景化功耗控制
+
+给 **MECHREVO 蛟龙16 Pro（X6xR55xK / Ryzen 9 9955HX / RTX 5070 Ti Laptop）** 做的一套
+Linux（Arch + KDE Plasma 6）功耗控制：按场景切功耗档，插拔电自动切，游戏手动一键切，
+显卡模式（独显直连 / 混合）可在命令行里切并重启生效，另附 CPU 降压（Curve Optimizer）调优脚手架。
+
+> 这台机器的关键事实：BIOS 里能切 MUX，但**没有**任何 Linux 驱动能替你切风扇/性能档/
+> 显卡模式。所以本项目的本质是：**用 EC 寄存器 + EFI 变量 + amd-pstate + ryzenadj，
+> 把 Windows「控制中心」能做的那部分在 Linux 上重做一遍。**
+
+---
+
+## 它到底改什么、不改什么
+
+| 改 | 怎么改 | 备注 |
+|---|---|---|
+| EC 性能档（办公/均衡/狂暴）+ 静音位 | ACPI `ECRR/ECRW` 写 EC RAM | 需要 `acpi_call` |
+| CPU EPP / boost / 频率上限 | `amd-pstate-epp` sysfs | 原生通道，最安全 |
+| CPU PPT / Tctl 温度墙 / CO 降压 | `ryzenadj` → SMU | 需要 AUR 包，可失败 |
+| dGPU Dynamic Boost / cTGP | `nvidia-powerd` + `ctgp_offset`（或 EC 0x0744） | 需标定 |
+| 独显直连 / 混合（MUX） | 写 EFI 变量 `OemMagicVariable` | **必须重启** |
+
+**明确不改**（按你的要求）：屏幕刷新率、亮度、充电阈值、蓝牙、键盘灯、外设供电。
+
+---
+
+## 安装
+
+```bash
+cd jiaolong-power
+sudo ./install.sh            # 幂等；会关掉 TLP
+sudo jlpower-probe           # 第一步：确认四条通道都通
+```
+
+依赖：`acpi_call`（pacman）、`ryzenadj`（AUR）、`stress-ng`（调优用）。
+GUI 部分**不需要额外包**：用的是系统的 python-gobject + AyatanaAppIndicator3。
+
+---
+
+## 日常用法
+
+```bash
+jlpower status          # 当前档位 / 电源 / 显卡模式 / 温度 / 风扇
+jlpower game            # 切游戏档（ai / office / battery / silent / present 同理）
+jlpower auto            # 按插拔电自动选档
+jlpower restore         # 全部回到出厂默认（不动显卡模式）
+jlpower list            # 看所有档位
+```
+
+**三个入口**：
+
+1. 命令行：上面的 `jlpower`
+2. 全局快捷键：`Meta+Shift+F1..F6` 对应六个档位，`F7` = 自动
+   （系统设置 → 键盘 → 快捷键 里搜 `jlpower` 可改键）
+3. KDE 托盘：装完自动启动，右键菜单选档 / 切显卡模式
+
+热键走的是 `KWin 脚本 → jlpower-user（会话总线）→ jlpowerd（系统总线）` 这条链。
+`jlpower-user` 由自启动拉起；如果热键按了没反应，先查它：
+
+```bash
+pgrep -af jlpower-user          # 应该有一个进程
+gdbus call --session --dest org.jlpower.User --object-path /org/jlpower/User \
+  --method org.jlpower.User.GetStatus | head -c 80
+```
+
+### 档位表
+
+| 档位 | 键 | EC 模式 | CPU | dGPU | MUX |
+|---|---|---|---|---|---|
+| `game` 游戏/重载 | F1 | 狂暴 | EPP=performance，boost 开，不限频 | Dynamic Boost 开 | 独显直连 |
+| `ai` AI/渲染 | F2 | 狂暴 | EPP=balance_performance，PPT 65/75W | Boost 开，cTGP+10 | 独显直连 |
+| `office` 插电办公 | F3 | 均衡 | EPP=balance_performance，boost 开 | Boost 开 | 混合 |
+| `present` 会议/演示 | F4 | 均衡 | EPP=balance_power，限 3.0GHz | Boost 开 | 不动 |
+| `silent` 夜深静音 | F5 | 办公+静音 | EPP=power，boost 关，限 2.4GHz，PPT 25W | Boost 关 | 混合 |
+| `battery` 拔电续航 | F6 | 办公+静音 | EPP=power，boost 关，限 3.2GHz，PPT 35W | Boost 关 | 混合 |
+
+改档位参数：编 `/etc/jlpower/profiles.toml`，然后 `jlpower reload`。
+
+---
+
+## 自动切换的边界
+
+- **自动**：插电 ↔ 拔电。插电套 `on_ac`（默认 office），拔电套 `on_battery`（默认 battery）。
+- **手动**：游戏 / AI / 静音 / 会议。
+- **MUX 永不自动写**：切档时如果目标档位要求另一种显卡模式，daemon 只发 D-Bus 信号；
+  托盘会弹一个 **30 秒倒计时** 的对话框，超时视为放弃（不重启）。你没点同意就绝不会写 EFI 变量。
+
+为什么 MUX 不能热切：独显直连是硬件通路，改完必须完整重启。**别相信任何号称能热切的工具。**
+
+---
+
+## CPU 降压（Curve Optimizer）
+
+9955HX 走不了 `intel-undervolt`（Intel 专用）也走不了 `amdctl`（只到 Zen3），
+唯一通道是 **SMU 的 CO 偏移**：
+
+```bash
+sudo jlpower-tune status              # 看通道是否可用
+sudo jlpower-tune verify -10          # 写入 -10 并跑一轮完整验证
+sudo jlpower-tune sweep --from -5 --step -5 --to -40   # 逐档扫到失败
+sudo jlpower-tune report              # 结果表
+```
+
+判据不是「能开机」，而是：空闲 5 分钟无 MCE/WHEA + 满载 + 单核三轮全过。
+**CO 不稳的典型症状是低负载随机崩，不是跑分时崩。**
+
+扫出来的稳定值写进 `/etc/jlpower/profiles.toml` 的 `cpu_co` 字段，daemon 每次切档会重放
+（SMU 写入不持久，重启会丢）。
+
+详见 `docs/03-调参指南.md`。
+
+---
+
+## 显卡模式（MUX）
+
+**支持快照 diff 标定**（当前默认 `verified = false` 且混合模式已弃用）。原理不是"改某个字节"，而是用 BIOS 自己产生的两种模式快照做模板，
+切换时**只改两份快照之间已知会变的那几个字节**，其余字节一个都不碰。
+
+在 `N.1.15MRO19` 实测 direct 与 hybrid 只差 2 个字节：
+
+| 文件偏移 | payload 偏移 | direct | hybrid |
+|---|---|---|---|
+| `0x33` | `0x2F` | `0x01` | `0x00` |
+| `0x66` | `0x62` | `0x01` | `0x00` |
+
+日常用法：
+
+```bash
+jlpower mux status       # 当前生效 / 变量记录 / 快照 / 差异位置
+jlpower mux direct       # 切独显直连（问你是否重启）
+jlpower mux hybrid       # 切混合（问你是否重启）
+jlpower mux restore      # 从自动备份回退
+```
+
+换过 BIOS 版本之后要**重新采集快照**（老快照可能不再匹配）：
+
+```bash
+# 在模式 A 下
+jlpower mux snapshot
+# 进 BIOS 切到模式 B 并重启
+jlpower mux snapshot
+jlpower mux diff        # 确认差异位置没变
+```
+
+安全措施：写前自动备份到 `/var/lib/jlpower/mux-backups/`，只改差异字节，
+写完读回校验，写后恢复 immutable 标志。
+
+**最坏情况**（写坏变量导致无法 POST）见 `docs/02-风险与回退.md`，先读再动手。
+
+## 已知限制
+
+1. **MUX 必须重启**，没有热切换。
+2. **dGPU 暂进不了 D3cold**：硬件/ACPI 实际具备 `_PR3` 与 `Video Memory Off`，
+   但在 Linux 7.3 + `nvidia-open 620.73.04` 下受上游回归影响仍报 `Runtime D3 status: Not supported`，待驱动/内核修复。
+3. **`ryzenadj -i` 读不到功耗**：Fire Range 的 PM table 版本（`0x00621202`）未被驱动识别，
+   写入可能有效但读不回来 —— 所以判据全部靠"行为"而不是"读数"。
+4. **EC 通道依赖 `acpi_call`**：内核升级后要重新 `modprobe acpi_call`（DKMS 包会处理）。
+5. **风扇曲线不可写**：EC 只接受"性能档"这种粗粒度切换。驱动作者明确不暴露手动 PWM。
+
+---
+
+## 文件位置
+
+| 路径 | 内容 |
+|---|---|
+| `/etc/jlpower/jlpower.toml` | 主配置（EV/AC 设备、EC 方法路径、寄存器地址） |
+| `/etc/jlpower/profiles.toml` | 六个档位定义 |
+| `/var/lib/jlpower/` | MUX 备份、调优结果、状态 |
+| `/run/jlpower/state.json` | 运行时状态 |
+| `/var/log/jlpower/jlpower.log` | 日志 |
+| `~/.local/state/jlpower/tray.log` | 托盘日志（超 1 MiB 自动轮转为 `tray.log.1`） |
+| `journalctl -u jlpowerd -f` | 服务日志 |
+
+卸载：`sudo ./install.sh --uninstall`（保留 `/etc/jlpower`）。
+离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`。
+
+## 一键安装 / 一键恢复原样
+
+```bash
+# 安装（幂等，可重复跑）
+sudo ./install.sh
+
+# 彻底恢复原样（先恢复硬件默认，再卸载全部组件与配置）
+sudo ./uninstall.sh
+
+# 保留配置的卸载
+sudo ./uninstall.sh --keep-config
+
+# 顺带把 TLP 重新启用
+sudo ./uninstall.sh --with-tlp
+```
+
+`install.sh` 还会安装：systemd 单元、D-Bus 策略、唤醒 hook、udev 节能规则、
+sysctl 配置、Plasma 会话守卫脚本、KWin 快捷键脚本、shell 补全、文档。
+
+`uninstall.sh` 不会碰：EFI 变量（MUX）、`/etc/cmdline.d`（你自己的内核参数）、
+KDE 输出配置。（注意：卸载前会先执行一次 `jlpower restore`，把 `0x0728` 静音位清零并将 `0x0751` 恢复为 `balanced`，按物理性能键可随时接管。）
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/00-速查.md](docs/00-速查.md) | 一页纸日常速查 |
+| [docs/01-架构与原理.md](docs/01-架构与原理.md) | 模块划分与数据流 |
+| [docs/02-风险与回退.md](docs/02-风险与回退.md) | 风险清单与救援流程 |
+| [docs/03-调参指南.md](docs/03-调参指南.md) | CO 降压、功耗调优、电池实测 |
+| [docs/04-EC寄存器表.md](docs/04-EC寄存器表.md) | EC 寄存器语义与实测值 |
+| [docs/05-验收清单.md](docs/05-验收清单.md) | 安装/改动后的验证步骤 |
+| [docs/06-档位详解与电池报告.md](docs/06-档位详解与电池报告.md) | 六档参数与设计理由 |
+| **[docs/07-交接文档.md](docs/07-交接文档.md)** | **接手项目先看这个** |

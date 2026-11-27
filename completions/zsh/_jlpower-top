@@ -1,0 +1,27 @@
+#compdef jlpower-top
+# jlpower-top —— 各部件功耗实时 TUI（jlpower 自动生成）
+
+_jlpower_top() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+    '--interval[刷新间隔秒数]' \
+    '--once[只打印一次]' \
+    '--preview[渲染一帧纯文本预览]' \
+    '--rows[预览行数]' \
+    '--cols[预览列数]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+
+        )
+        _describe -t commands "jlpower-top" subcmds
+        ;;
+    esac
+}
+
+_jlpower_top "$@"

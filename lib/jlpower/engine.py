@@ -1,0 +1,407 @@
+"""编排层：把 profile 翻译成一串动作并执行（系统里唯一的写者）。"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import time
+from typing import Any, Callable
+
+from .backends import CpuBackend, Detect, ECBackend, GpuBackend, MuxBackend
+from .core import Config, State, Step, log, read_text, write_text
+
+EPP_RANK = {"power": 0, "balance_power": 1, "balance_performance": 2, "performance": 3}
+ASPM_POLICIES = ("default", "performance", "powersave", "powersupersave")
+ASPM_POLICY_PATH = "/sys/module/pcie_aspm/parameters/policy"
+VM_DIRTY_WRITEBACK_PATH = "/proc/sys/vm/dirty_writeback_centisecs"
+VM_LAPTOP_MODE_PATH = "/proc/sys/vm/laptop_mode"
+
+
+class Engine:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.ec = ECBackend(cfg)
+        self.mux = MuxBackend(cfg)
+        self.cpu = CpuBackend(cfg)
+        self.gpu = GpuBackend(cfg, self.ec)
+        self.detect = Detect(cfg, self.ec, self.mux)
+        self._bat_hist: list[tuple[float, float]] = []   # (时间戳, Wh)
+        self._bat_last_status: str = ""
+        self.state = State.load(cfg)
+        if not self.state.profile:
+            self.state.profile = self.cfg.get("general.on_ac", "office")
+
+    # -------------------------------------------------------------- apply --
+    def apply(self, name: str, dry_run: bool = False) -> dict[str, Any]:
+        prof = self.cfg.profile(name)
+        log().info("应用 profile: %s (%s)%s", name, prof.get("label", ""),
+                   " [dry-run]" if dry_run else "")
+        steps: list[Step] = []
+
+        def do(label: str, fn: Callable[[], Step]) -> None:
+            if dry_run:
+                steps.append(Step(label, True, "dry-run，未执行", skipped=True))
+            else:
+                steps.append(fn())
+
+        # 1) EC：性能模式 / 静音位
+        if "ec_perf" in prof:
+            do(f"EC.perf={prof['ec_perf']}", lambda: self.ec.set_perf_mode(prof["ec_perf"]))
+        if "ec_quiet" in prof:
+            do(f"EC.quiet={int(prof['ec_quiet'])}",
+               lambda: self.ec.set_quiet_boost(int(prof["ec_quiet"])))
+
+        # 2) CPU：EPP / boost / 频率上限 / PPT / CO
+        if "cpu_epp" in prof:
+            ec_val = None
+            if self.cfg.get("ec.sync_cpu_with_key", True) and self.ec.available:
+                ec_val = self.ec.current_mode().get("value")
+            target_epp, reason = self.effective_epp(name, ec_val)
+            if target_epp:
+                if reason == "key":
+                    steps.append(Step(f"CPU.epp={prof['cpu_epp']}", True,
+                                      f"由物理键同步（{target_epp}），跳过", skipped=True))
+                else:
+                    do(f"CPU.epp={target_epp}", lambda: self.cpu.set_epp(target_epp))
+        if "cpu_boost" in prof:
+            do(f"CPU.boost={int(prof['cpu_boost'])}",
+               lambda: self.cpu.set_boost(bool(prof["cpu_boost"])))
+        if "cpu_max_mhz" in prof:
+            do(f"CPU.max={prof['cpu_max_mhz']}MHz",
+               lambda: self.cpu.set_max_mhz(int(prof["cpu_max_mhz"])))
+        if prof.get("cpu_ppt"):
+            def _do_ppt() -> Step:
+                st = self.cpu.apply_ppt(prof.get("cpu_ppt"))
+                if st.ok and not st.skipped:
+                    self.state.ppt_modified = True
+                return st
+            do("CPU.ppt", _do_ppt)
+        elif self.state.ppt_modified:
+            do("CPU.ppt", self._reset_ppt)
+        if "cpu_co" in prof:
+            do(f"CPU.co={prof['cpu_co']}", lambda: self.cpu.apply_co(int(prof["cpu_co"])))
+
+        # 3) GPU：Dynamic Boost / cTGP
+        if "dgpu_powerd" in prof:
+            do(f"GPU.powerd={bool(prof['dgpu_powerd'])}",
+               lambda: self.gpu.set_powerd(bool(prof["dgpu_powerd"])))
+        if "ctgp_offset" in prof:
+            do(f"GPU.ctgp={prof['ctgp_offset']}",
+               lambda: self.gpu.set_ctgp(int(prof["ctgp_offset"])))
+
+        # 3.2) PCIe ASPM 与 VM 脏页回写策略
+        if "pcie_aspm" in prof:
+            do(f"PCIe.aspm={prof['pcie_aspm']}",
+               lambda: self._set_pcie_aspm(str(prof["pcie_aspm"])))
+        if "vm_dirty_writeback" in prof or "vm_laptop_mode" in prof:
+            dirty_cs = int(prof["vm_dirty_writeback"]) if "vm_dirty_writeback" in prof else None
+            laptop_m = int(prof["vm_laptop_mode"]) if "vm_laptop_mode" in prof else None
+            do("VM.回写策略", lambda: self._set_vm_tuning(dirty_cs, laptop_m))
+
+        # 3.5) 显示刷新率（按档位；没配就不动）
+        # GPU 频率策略：拔电时压显存频率能省 20W+（9001→810MHz）
+        core_max = prof.get("dgpu_core_max")
+        mem_max = prof.get("dgpu_mem_max")
+        if core_max or mem_max:
+            do(f"GPU.锁频 core≤{core_max or 'auto'} mem≤{mem_max or 'auto'}",
+               lambda: self._lock_gpu(core_max, mem_max))
+        else:
+            # 无锁频配置的档位（插电场景）一律解除锁频
+            do("GPU.解除锁频", self._unlock_gpu)
+
+        refresh_hz = prof.get("refresh_hz")
+        if refresh_hz:
+            steps.append(Step(f"显示={refresh_hz}Hz", True,
+                              "由客户端应用（daemon 无会话上下文）", skipped=True))
+
+        # 4) MUX：只算意图，不在这里写（要重启，必须经用户确认）
+        want = prof.get("mux")
+        current = self.detect.mux_actual()
+        mux_pending = ""
+        if want in ("direct", "hybrid") and want != current:
+            mux_pending = want
+            steps.append(Step(f"MUX 期望={want}", True,
+                              f"当前 {current}，需重启生效（等待确认）", skipped=True))
+        else:
+            steps.append(Step("MUX 保持", True, current, skipped=True))
+
+        ok = all(s.ok or s.skipped for s in steps)
+        if not dry_run:
+            self.state.applied = ok
+            if ok:
+                self.state.profile = name
+            self.state.auto = False
+            self.state.steps = [s.as_dict() for s in steps]
+            self.state.mux_actual = current
+            self.state.mux_pending = mux_pending
+            self.state.save(self.cfg)
+
+        return {
+            "profile": name,
+            "label": prof.get("label", name),
+            "ok": ok,
+            "dry_run": dry_run,
+            "mux_pending": mux_pending,
+            "refresh_hz": refresh_hz,
+            "steps": [s.as_dict() for s in steps],
+            "at": time.time(),
+        }
+
+    # ------------------------------------------------------------- restore --
+    def restore(self) -> dict[str, Any]:
+        """回到出厂风格的安全状态（不改 MUX）。"""
+        steps = [
+            self.ec.set_quiet_boost(0),
+            self.ec.set_perf_mode("balanced", force=True),
+            self.cpu.set_epp("balance_performance"),
+            self.cpu.set_boost(True),
+            self.cpu.set_max_mhz(0),
+            self._reset_ppt() if self.state.ppt_modified else self.cpu.apply_ppt(None),
+            self.cpu.apply_co(0),
+            self.gpu.set_powerd(False),
+            self.gpu.set_ctgp(0),
+            self._unlock_gpu(),
+            self._set_vm_tuning(500, 0),
+        ]
+        ok = all(s.ok or s.skipped for s in steps)
+        on_ac = self.cfg.get("general.on_ac", "office")
+        refresh_hz = (self.cfg.profiles.get(on_ac) or {}).get("refresh_hz", 240)
+        self.state.profile = "restore"
+        self.state.applied = ok
+        self.state.auto = False
+        self.state.steps = [s.as_dict() for s in steps]
+        self.state.save(self.cfg)
+        return {"profile": "restore", "label": "恢复默认",
+                "ok": ok,
+                "refresh_hz": refresh_hz,
+                "steps": [s.as_dict() for s in steps]}
+
+    def _reset_ppt(self) -> Step:
+        """恢复默认 PPT（需配置 [cpu] default_ppt；未配置则明确提示需重启）。"""
+        default_ppt = self.cfg.get("cpu.default_ppt")
+        if isinstance(default_ppt, dict) and default_ppt:
+            st = self.cpu.apply_ppt(default_ppt)
+            if st.ok and not st.skipped:
+                self.state.ppt_modified = False
+            return st
+        return Step("CPU.ppt", True, "未配置 cpu.default_ppt，先前写入的 PPT 需重启恢复", skipped=True)
+
+    # -------------------------------------------------------------- status --
+    @staticmethod
+    def _nvsmi(*args: str) -> subprocess.CompletedProcess | None:
+        exe = shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"
+        try:
+            return subprocess.run([exe, *args], capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def effective_epp(self, profile_name: str, ec_val: int | None) -> tuple[str | None, str]:
+        """计算当前档位 + EC 状态下的有效 EPP。
+
+        返回 (epp, source):
+          - sync_cpu_with_key=false: 直接用档位 cpu_epp
+          - 档位为省电封顶 (cpu_epp == "power"): 强制 "power"，避免物理键均衡/EC 0x00 拉高功耗
+          - 其余情况: 优先按物理键 (0xA0/0x20/0x30) 映射；若 EC 在非标准态 (如 0x00) 则回退档位 cpu_epp
+        """
+        prof_epp = (self.cfg.profiles.get(profile_name) or {}).get("cpu_epp")
+        if not self.cfg.get("ec.sync_cpu_with_key", True):
+            return prof_epp, "profile"
+        if prof_epp == "power":
+            return "power", "省电档位封顶 power"
+        mapping = {
+            int(self.cfg.get("ec.perf_office", 0xA0)): self.cfg.get("ec.sync_office_epp", "power"),
+            int(self.cfg.get("ec.perf_balanced", 0x20)): self.cfg.get("ec.sync_balanced_epp", "balance_performance"),
+            int(self.cfg.get("ec.perf_beast", 0x30)): self.cfg.get("ec.sync_turbo_epp", "performance"),
+        }
+        key_epp = mapping.get(ec_val) if ec_val is not None else None
+        if key_epp:
+            return key_epp, "key"
+        if prof_epp:
+            return prof_epp, "EC 非标准态，回退档位 EPP"
+        return None, ""
+
+    @staticmethod
+    def _set_pcie_aspm(policy: str) -> Step:
+        policy = policy.strip()
+        if policy not in ASPM_POLICIES:
+            return Step(f"PCIe.aspm={policy}", False, f"非法策略（可选 {ASPM_POLICIES}）")
+        try:
+            write_text(ASPM_POLICY_PATH, policy)
+            cur = read_text(ASPM_POLICY_PATH)
+        except (FileNotFoundError, PermissionError):
+            return Step(f"PCIe.aspm={policy}", True, "内核未开启或未暴露 ASPM 参数，跳过", skipped=True)
+        except OSError as exc:
+            return Step(f"PCIe.aspm={policy}", False, str(exc))
+        ok = f"[{policy}]" in cur
+        return Step(f"PCIe.aspm={policy}", ok, cur)
+
+    @staticmethod
+    def _set_vm_tuning(dirty_cs: int | None, laptop_mode: int | None) -> Step:
+        parts: list[str] = []
+        try:
+            if dirty_cs is not None:
+                try:
+                    write_text(VM_DIRTY_WRITEBACK_PATH, int(dirty_cs))
+                    parts.append(f"dirty={int(dirty_cs)}")
+                except FileNotFoundError:
+                    pass
+            if laptop_mode is not None:
+                try:
+                    write_text(VM_LAPTOP_MODE_PATH, int(laptop_mode))
+                    parts.append(f"laptop={int(laptop_mode)}")
+                except FileNotFoundError:
+                    pass
+        except OSError as exc:
+            return Step("VM.回写策略", False, str(exc))
+        if not parts:
+            return Step("VM.回写策略", True, "无可用 sysctl 节点，跳过", skipped=True)
+        return Step("VM.回写策略", True, " ".join(parts))
+
+    def _lock_gpu(self, core_max, mem_max) -> Step:
+        if not shutil.which("nvidia-smi"):
+            return Step("GPU.锁频", True, "无 nvidia-smi", skipped=True)
+        errs = []
+        if core_max:
+            lo_core = min(180, int(core_max))
+            r1 = self._nvsmi("-lgc", f"{lo_core},{int(core_max)}")
+            if r1 is None or r1.returncode != 0:
+                errs.append((r1.stderr or r1.stdout or "lgc 失败").strip() if r1 else "lgc 超时")
+        if mem_max:
+            lo_mem = min(405, int(mem_max))
+            r2 = self._nvsmi("-lmc", f"{lo_mem},{int(mem_max)}")
+            if r2 is None or r2.returncode != 0:
+                errs.append((r2.stderr or r2.stdout or "lmc 失败").strip() if r2 else "lmc 超时")
+        if errs:
+            return Step("GPU.锁频", False, "; ".join(errs)[:200])
+        r = self._nvsmi("--query-gpu=clocks.sm,clocks.mem,power.draw",
+                        "--format=csv,noheader,nounits")
+        cur = r.stdout.strip() if r else ""
+        return Step("GPU.锁频", bool(cur), cur or "nvidia-smi 无返回")
+
+    def _unlock_gpu(self) -> Step:
+        if not shutil.which("nvidia-smi"):
+            return Step("GPU.解除锁频", True, "无 nvidia-smi", skipped=True)
+        errs = []
+        for flag in ("-rgc", "-rmc"):
+            r = self._nvsmi(flag)
+            if r is None or r.returncode != 0:
+                errs.append((r.stderr or r.stdout or f"{flag} 失败").strip() if r else f"{flag} 超时")
+        if errs:
+            return Step("GPU.解除锁频", False, "; ".join(errs)[:200])
+        r = self._nvsmi("--query-gpu=clocks.sm,clocks.mem",
+                        "--format=csv,noheader,nounits")
+        cur = r.stdout.strip() if r else ""
+        return Step("GPU.解除锁频", True, cur or "已恢复自动")
+
+    def _runtime(self, bat: dict | None) -> dict:
+        """剩余续航估算：能量 = 电荷 × 电压，除以平滑后的放电功率。"""
+        if not bat:
+            return {}
+        out: dict[str, Any] = {}
+        e_now = bat.get("energy_now_wh")
+        power = bat.get("power_w")
+        status = (bat.get("status") or "")
+        if e_now is None:
+            return out
+
+        # 用能量差分算平均功率：比瞬时采样可靠得多（实测差 10%）。
+        now = time.time()
+        hist = self._bat_hist
+        if status != self._bat_last_status:
+            hist.clear()
+            self._bat_last_status = status
+        if status in ("Discharging", "Charging"):
+            hist.append((now, float(e_now)))
+            while len(hist) > 2 and now - hist[0][0] > 600:
+                hist.pop(0)
+            if len(hist) >= 2 and now - hist[0][0] >= 180:
+                dt = now - hist[0][0]
+                de = hist[0][1] - hist[-1][1]
+                rate_e = de if status == "Discharging" else -de
+                if dt > 0 and rate_e > 0:
+                    power = round(rate_e / dt * 3600, 2)
+                    out["power_source"] = "energy-delta"
+        if power is None:
+            return out
+        out["energy_wh"] = round(e_now, 2)
+        out["power_w"] = round(power, 2)
+        if status == "Discharging" and power > 0.5:
+            out["hours"] = round(e_now / power, 2)
+            out["mode"] = "discharge"
+        elif status == "Charging" and bat.get("energy_full_wh") and power > 0.5:
+            left = max(0.0, bat["energy_full_wh"] - e_now)
+            out["hours"] = round(left / power, 2)
+            out["mode"] = "charge"
+        elif status == "Full":
+            out["mode"] = "full"
+        return out
+
+    def _mux_consistent(self) -> bool:
+        """EFI 变量里的模式是否与当前实际驱动的显卡一致。
+
+        BIOS 可能静默回退变量（2026-11-18 出现过），依赖该变量的配置
+        （如 KWin 只用核显）会因此把桌面搞黑。
+        """
+        try:
+            var = self.mux.current()
+            act = self.detect.mux_actual()
+            if var not in ("direct", "hybrid") or act == "unknown":
+                return True
+            return var == act
+        except Exception:  # noqa: BLE001
+            return True
+
+    def status(self) -> dict[str, Any]:
+        snap = self.detect.snapshot()
+        disp = snap.get("displays") or {}
+        prof = self.cfg.profiles.get(self.state.profile, {})
+        return {
+            "profile": self.state.profile,
+            "profile_label": prof.get("label", "恢复默认" if self.state.profile == "restore" else self.state.profile),
+            "applied": self.state.applied,
+            "auto": self.state.auto,
+            "mux": snap.get("mux"),
+            "mux_intent": snap.get("mux_intent"),
+            "mux_pending": self.state.mux_pending,
+            "refresh_hz": (self.cfg.profiles.get(self.state.profile) or {}).get("refresh_hz"),
+            "mux_consistent": self._mux_consistent(),
+            "mux_verified": self.mux.verified,
+            "mux_snapshots": list(self.mux.snapshots()),
+            "mux_diff_positions": [f"0x{i:02X}" for i in self.mux.diff_positions()],
+            "mux_offset": self.mux.offset,
+            "ac_online": snap.get("ac_online"),
+            "battery": snap.get("battery"),
+            "runtime": self._runtime(snap.get("battery")),
+            "displays": disp,
+            "thermals": snap.get("thermals"),
+            "fans": snap.get("fans"),
+            "dgpu_power_state": snap.get("dgpu_power_state"),
+            "dgpu": self.gpu.nvidia_smi(),
+            "cpu": self.cpu.info(),
+            "epp_choices": self.cpu.epp_choices(),
+            "ryzenadj": {"installed": bool(shutil.which(self.cpu.ryzenadj))},
+            "ec": {"available": self.ec.available, "error": self.ec.error,
+                   "mode": self.ec.current_mode() if self.ec.available else None,
+                   "perf_owner": self.ec.perf_owner},
+            "ctgp_path": self.gpu.ctgp_path(),
+            "steps": self.state.steps,
+            "profiles": [{"name": n, "label": p.get("label", n), "desc": p.get("desc", "")}
+                         for n, p in self.cfg.profiles.items()],
+            "updated": self.state.updated,
+        }
+
+    # --------------------------------------------------------------- auto --
+    def auto_profile(self) -> str:
+        ac = self.detect.ac_online()
+        if ac is None:
+            return self.cfg.get("general.on_ac", "office")
+        return self.cfg.get("general.on_ac", "office") if ac else self.cfg.get(
+            "general.on_battery", "battery")
+
+    def apply_auto(self) -> dict[str, Any]:
+        name = self.auto_profile()
+        res = self.apply(name)
+        self.state.auto = True
+        self.state.ac_online = self.detect.ac_online()
+        self.state.save(self.cfg)
+        return res

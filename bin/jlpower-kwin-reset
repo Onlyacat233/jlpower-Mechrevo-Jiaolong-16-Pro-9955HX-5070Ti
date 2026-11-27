@@ -1,0 +1,69 @@
+#!/bin/bash
+# 撤销 jlpower 安装在 Plasma 会话里的显示守卫，并重启。
+#
+# 什么时候用：显示守卫（kwin-drm.sh / 00-jlpower-safe-mode.sh）导致
+#   黑屏、无法登录、KWin 起不来时，通过 SSH 或 TTY 执行本脚本。
+#
+# 用法：sudo jlpower-kwin-reset        撤销并重启
+#       sudo jlpower-kwin-reset --no-reboot   只撤销，不重启
+set -u
+
+NO_REBOOT=0
+case "${1:-}" in
+    "") ;;
+    --no-reboot) NO_REBOOT=1 ;;
+    -h|--help)
+        echo "用法: sudo jlpower-kwin-reset [--no-reboot]"
+        exit 0
+        ;;
+    *)
+        echo "未知参数: $1（用法: sudo jlpower-kwin-reset [--no-reboot]）" >&2
+        exit 2
+        ;;
+esac
+
+# 以 sudo 运行或纯 root TTY 登录时，尝试还原目标用户的 home
+TARGET_HOME="$HOME"
+if [ "$(id -u)" = 0 ]; then
+    TARGET_USER="${SUDO_USER:-}"
+    if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = root ]; then
+        TARGET_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$2 >= 1000 {print $3; exit}' || true)"
+    fi
+    if [ -n "$TARGET_USER" ]; then
+        TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6 || true)"
+    elif [ "$TARGET_HOME" = /root ]; then
+        for d in /home/*/.config/plasma-workspace/env; do
+            if [ -d "$d" ]; then
+                TARGET_HOME="${d%/.config/plasma-workspace/env}"
+                break
+            fi
+        done
+    fi
+fi
+[ -n "$TARGET_HOME" ] || { echo "找不到目标用户的家目录" >&2; exit 1; }
+
+ENV_DIR="$TARGET_HOME/.config/plasma-workspace/env"
+echo "目标用户家目录: $TARGET_HOME"
+
+found=0
+for f in 00-jlpower-safe-mode.sh kwin-drm.sh; do
+    if [ -e "$ENV_DIR/$f" ]; then
+        rm -f "$ENV_DIR/$f" && echo "  已删除 $f"
+        found=1
+    fi
+done
+[ "$found" = 0 ] && echo "  没有找到守卫脚本（可能已经撤销过）"
+
+# 备份的 KDE 输出配置也顺带还原（如果之前消毒过）
+CFG="$TARGET_HOME/.config/kwinoutputconfig.json"
+if [ -f "$CFG.bak" ]; then
+    mv -f "$CFG.bak" "$CFG" && echo "  已还原 kwinoutputconfig.json.bak"
+fi
+
+if [ "$NO_REBOOT" = 1 ]; then
+    echo "完成（未重启）。重新登录后生效。"
+    exit 0
+fi
+echo "3 秒后重启…"
+sleep 3
+systemctl reboot

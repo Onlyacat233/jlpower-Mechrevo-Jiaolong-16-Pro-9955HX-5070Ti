@@ -1,0 +1,123 @@
+# 场景档位定义
+#
+# 设计原则：
+#   * 只碰「功耗 / 频率 / 电压 / 风扇档 / dGPU TGP / MUX 意图」
+#   * 刷新率按档位切换（300/240/60，由客户端在会话里应用）
+#   * 不碰 亮度、充电阈值、蓝牙
+#   * 每个字段都可省略，省略 = 不改动（保持上一次的状态）
+#
+# cpu_epp      : performance | balance_performance | balance_power | power
+# cpu_boost    : 1 开 CPB / 0 关
+# cpu_max_mhz  : 0 = 不限制；否则写 scaling_max_freq（受 cpuinfo_max_freq 夹紧）
+# cpu_ppt      : 可选，{ stapm=W, fast=W, slow=W, tctl=℃ }，需要 ryzenadj
+# ec_perf      : office | balanced | beast
+# ec_quiet     : 1 = 静音（风扇上限压低）/ 0 = 高能
+# dgpu_powerd  : true/false —— 控制 nvidia-powerd（Dynamic Boost 开关）
+# ctgp_offset  : 整数，0 = 出厂默认；越大 TGP 越高（需 nvidia-powerd 在跑）
+# mux          : direct | hybrid（省略 = 不动 MUX）
+
+[profiles.game]
+label = "游戏 / 重载"
+desc  = "独显直连 + 狂暴 + 满 TGP。插电打 3A / 竞技网游。"
+ec_perf       = "beast"
+ec_quiet      = 0
+cpu_epp       = "performance"
+cpu_boost     = 1
+cpu_max_mhz   = 0
+dgpu_powerd   = true
+ctgp_offset   = 0
+mux           = "direct"
+cpu_co        = -25   # 本机实测：-35 完整精测通过，按负载留余量
+refresh_hz    = 300
+vm_dirty_writeback = 500
+vm_laptop_mode     = 0
+
+[profiles.ai]
+label = "AI / 渲染"
+desc  = "dGPU 吃满，CPU 让出功耗预算，避免两边抢电。"
+ec_perf       = "beast"
+ec_quiet      = 0
+cpu_epp       = "balance_performance"
+cpu_boost     = 1
+cpu_max_mhz   = 0
+cpu_ppt       = { stapm = 65, fast = 75, slow = 75, tctl = 92 }
+dgpu_powerd   = true
+ctgp_offset   = 10
+mux           = "direct"
+cpu_co        = -25   # 本机实测：-35 完整精测通过，按负载留余量
+refresh_hz    = 300
+vm_dirty_writeback = 500
+vm_laptop_mode     = 0
+
+[profiles.office]
+label = "插电办公"
+desc  = "写代码 / 编译 / 多开。性能够用，功耗和噪音收敛。"
+ec_perf       = "balanced"
+ec_quiet      = 0
+cpu_epp       = "balance_performance"
+cpu_boost     = 1
+cpu_max_mhz   = 0
+dgpu_powerd   = true
+ctgp_offset   = 0
+# mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
+cpu_co        = -30   # 本机实测：-35 完整精测通过，按负载留余量
+refresh_hz    = 240
+vm_dirty_writeback = 500
+vm_laptop_mode     = 0
+
+[profiles.battery]
+label = "拔电续航"
+desc  = "混合模式下核显出图、dGPU 休眠，CPU 限功耗关 boost。"
+ec_perf       = "office"
+ec_quiet      = 1
+cpu_epp       = "power"
+cpu_boost     = 0
+cpu_max_mhz   = 3200
+cpu_ppt       = { stapm = 35, fast = 45, slow = 40, tctl = 85 }
+dgpu_powerd   = false
+ctgp_offset   = 0
+# mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
+cpu_co        = -35   # 本机实测：-35 完整精测通过，按负载留余量
+refresh_hz    = 60
+dgpu_core_max = 1200
+dgpu_mem_max  = 810
+vm_dirty_writeback = 1500
+vm_laptop_mode     = 5
+
+[profiles.silent]
+label = "夜深静音"
+desc  = "看片 / 写作。风扇压到最低，温度优先，性能够用就行。"
+ec_perf       = "office"
+ec_quiet      = 1
+cpu_epp       = "power"
+cpu_boost     = 0
+cpu_max_mhz   = 2400
+cpu_ppt       = { stapm = 25, fast = 35, slow = 30, tctl = 80 }
+dgpu_powerd   = false
+ctgp_offset   = 0
+# mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
+cpu_co        = -35   # 本机实测：-35 完整精测通过，按负载留余量
+refresh_hz    = 60
+dgpu_core_max = 1200
+dgpu_mem_max  = 810
+vm_dirty_writeback = 1500
+vm_laptop_mode     = 5
+
+[profiles.present]
+label = "会议 / 演示"
+desc  = "外接 HDMI 或投影。低噪、稳定、不降频。"
+ec_perf       = "balanced"
+ec_quiet      = 1
+# EPP 由物理键档位决定（sync_cpu_with_key=true 时本行不生效）
+cpu_epp       = "balance_power"
+cpu_boost     = 1
+cpu_max_mhz   = 3000
+dgpu_powerd   = true
+ctgp_offset   = 0
+cpu_co        = -30   # 本机实测：-35 完整精测通过，按负载留余量
+refresh_hz    = 240
+dgpu_core_max = 1200
+dgpu_mem_max  = 810
+vm_dirty_writeback = 500
+vm_laptop_mode     = 0
+

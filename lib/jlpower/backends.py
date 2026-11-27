@@ -1,0 +1,864 @@
+"""底层动作层：EC / MUX / CPU / GPU / 状态检测。
+
+每个后端都遵守两条纪律：
+  1. 只做「一次一个动作」，不猜测、不批量盲写；
+  2. 写操作尽量读回校验，失败立即报告（不吞异常）。
+"""
+
+from __future__ import annotations
+
+import fcntl
+import glob
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from .core import Config, Step, clamp, log, parse_hex_response, read_text, write_text
+
+# =============================================================== EC ==========
+class ECBackend:
+    """通过 acpi_call 调 ACPI 方法读写 EC RAM。
+
+    本机 EC 的 ACPI 入口是 INOU0000 设备上的 ECRR / ECRW 方法，
+    地址空间是 16 位扩展寻址（0x0751 这类），不是传统 0x62/0x66 端口。
+    """
+
+    LOCK = "/run/jlpower/ec.lock"
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        sec = cfg.section("ec")
+        self.enabled = bool(sec.get("enabled", True))
+        self.path = sec.get("acpi_call", "/proc/acpi/call")
+        self.read_m = self._norm(sec.get("read_method", "\\_SB.INOU.ECRR"))
+        self.write_m = self._norm(sec.get("write_method", "\\_SB.INOU.ECRW"))
+        self.verify = bool(sec.get("verify_readback", True))
+        # 关键：EC 性能模式归谁管
+        #   "key" = 物理键管，OS 只读不写（默认）
+        #   "os"  = daemon 写
+        self.perf_owner = str(sec.get("perf_mode_owner", "key")).lower()
+        # 置 0x0741 bit0 会让 EC 进入"软件接管"，物理键失效——默认绝不碰
+        self.set_cc_online = bool(sec.get("set_cc_online", False))
+        self._available: bool | None = None
+        self._err = ""
+
+    @staticmethod
+    def _norm(m: str) -> str:
+        m = m.strip()
+        return m if m.startswith("\\") else "\\" + m
+
+    # -- 基础 -------------------------------------------------------------
+    @property
+    def available(self) -> bool:
+        if self._available is None:
+            self._available = self._ensure()
+        return self._available
+
+    def _ensure(self) -> bool:
+        if not self.enabled:
+            self._err = "配置中已禁用 EC"
+            return False
+        if not os.path.exists(self.path):
+            for mod in ("acpi_call",):
+                subprocess.run(["modprobe", mod], capture_output=True, check=False)
+            if not os.path.exists(self.path):
+                self._err = "acpi_call 未加载（/proc/acpi/call 不存在）"
+                return False
+        ok, msg = self.read_reg(0x0751)
+        if not ok:
+            self._err = f"EC 不可读: {msg}"
+            return False
+        return True
+
+    @property
+    def error(self) -> str:
+        return self._err
+
+    def _acpi(self, call: str) -> int | None:
+        """串行化调用 /proc/acpi/call。"""
+        os.makedirs(os.path.dirname(self.LOCK), exist_ok=True)
+        with open(self.LOCK, "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                with open(self.path, "w", encoding="utf-8") as fh:
+                    fh.write(call)
+                raw = read_text(self.path)
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+        return parse_hex_response(raw)
+
+    # -- 读写 -------------------------------------------------------------
+    def read_reg(self, addr: int) -> tuple[bool, Any]:
+        if not self.enabled:
+            return False, "disabled"
+        try:
+            val = self._acpi(f"{self.read_m} 0x{addr:04X}")
+        except (RuntimeError, OSError) as exc:
+            return False, str(exc)
+        if val is None:
+            return False, "空返回"
+        return True, val
+
+    def write_reg(self, addr: int, value: int, verify: bool | None = None) -> Step:
+        name = f"EC[0x{addr:04X}]=0x{value:02X}"
+        if not self.enabled:
+            return Step(name, True, "已禁用", skipped=True)
+        if not self.available:
+            return Step(name, False, self._err)
+        try:
+            ret = self._acpi(f"{self.write_m} 0x{addr:04X} 0x{value:02X}")
+        except (RuntimeError, OSError) as exc:
+            return Step(name, False, f"写失败: {exc}")
+
+        # ECRW 的返回值不可靠：本机恒返回 0xFFFFFFFE，但写入确实生效。
+        # 所以只把「读回值」当判据，返回值仅用于诊断记录。
+        note = f"（方法返回 0x{ret:X}，已忽略）" if ret not in (None, 0) else ""
+
+        if verify if verify is not None else self.verify:
+            for _ in range(3):
+                time.sleep(0.02)
+                ok, back = self.read_reg(addr)
+                if not ok:
+                    continue
+                if int(back) & 0xFF == value & 0xFF:
+                    return Step(name, True, f"读回 0x{int(back):02X}{note}")
+                time.sleep(0.03)
+            ok, back = self.read_reg(addr)
+            got = f"0x{int(back):02X}" if ok else "读失败"
+            return Step(name, False, f"读回 {got} ≠ 写入 0x{value:02X}{note}")
+        return Step(name, True, f"已写{note}")
+
+    # -- 语义化动作 -------------------------------------------------------
+    # 官方三档（物理键实际使用的值）：办公 A0 / 均衡 20 / 狂暴 30
+    MODE_LABEL = {0xA0: "办公", 0x20: "均衡", 0x30: "狂暴",
+                  0x00: "内部0", 0x10: "内部1"}
+
+    def current_mode(self) -> dict:
+        ok, v = self.read_reg(int(self.cfg.section("ec").get("reg_perf_mode", 0x0751)))
+        if not ok:
+            return {"value": None, "label": "读失败"}
+        val = int(v) & 0xFF
+        return {"value": val, "label": self.MODE_LABEL.get(val, f"未知0x{val:02X}")}
+
+    def set_perf_mode(self, mode_name: str, force: bool = False) -> Step:
+        """写 EC 性能档。
+
+        force=True 用于 jlpower restore —— 即使用户把控制权交给物理键，
+        恢复出厂时也必须把 EC 写回官方值，否则会停留在内部态（实测 0x00）。
+        """
+        sec = self.cfg.section("ec")
+        if self.perf_owner == "key" and not force:
+            cur = self.current_mode()
+            val = cur.get("value")
+            val_s = f"0x{val:02X}" if val is not None else "N/A"
+            return Step(f"EC.perf={mode_name}", True,
+                        f"由物理键管理（当前 {cur['label']} {val_s}），OS 不写",
+                        skipped=True)
+        table = {
+            "office": int(sec.get("perf_office", 0xA0)),
+            "balanced": int(sec.get("perf_balanced", 0x20)),
+            "beast": int(sec.get("perf_beast", 0x30)),
+        }
+        if mode_name not in table:
+            return Step(f"EC.perf={mode_name}", False, f"未知模式（可选 {list(table)}）")
+        # ⚠️ 0x0741 bit0 = "软件接管"。置 1 后物理键失效（实测），所以默认不动它。
+        online = int(sec.get("reg_cc_online", 0x0741))
+        ok, cur = self.read_reg(online)
+        if ok and self.set_cc_online and not (int(cur) & 0x01):
+            log().warning("置 0x0741 bit0 会屏蔽物理键，仅因 set_cc_online=true 才写入")
+            self.write_reg(online, int(cur) | 0x01)
+        return self.write_reg(int(sec.get("reg_perf_mode", 0x0751)), table[mode_name])
+
+    def set_quiet_boost(self, on: int) -> Step:
+        reg = int(self.cfg.section("ec").get("reg_quiet_boost", 0x0728))
+        return self.write_reg(reg, 0x01 if on else 0x00)
+
+    def fan_level(self) -> dict[str, Any]:
+        sec = self.cfg.section("ec")
+        out: dict[str, Any] = {}
+        for key, reg, be in (("cpu", sec.get("reg_rpm_cpu", 0x0464), True),
+                             ("gpu", sec.get("reg_rpm_gpu", 0x046B), False)):
+            ok1, hi = self.read_reg(int(reg))
+            ok2, lo = self.read_reg(int(reg) + 1)
+            if ok1 and ok2:
+                a, b = int(hi) & 0xFF, int(lo) & 0xFF
+                out[key] = (a << 8 | b) if be else (b << 8 | a)
+        for key, reg in (("level_cpu", sec.get("reg_fan_cpu", 0x075B)),
+                         ("level_gpu", sec.get("reg_fan_gpu", 0x075C))):
+            ok, v = self.read_reg(int(reg))
+            if ok:
+                out[key] = int(v) & 0xFF
+        return out
+
+
+# ============================================================== MUX ==========
+class MuxBackend:
+    """独显直连 / 混合 的 EFI 变量读写。
+
+    实现策略（2026-11-15 实测后确定）：
+      不再假设"某个字节 = MUX"，而是用 BIOS 自己产生的两种模式的完整快照做模板，
+      只改动两份快照之间**已知会变**的那几个字节，其余字节原样保留。
+
+    实测本机（N.1.15MRO19）direct vs hybrid 只有 2 个字节不同：
+      文件偏移 0x33 (payload 0x2F) 和 0x66 (payload 0x62)，direct=0x01 hybrid=0x00。
+
+    没有该模式快照时，退回单字节 offset 模式，但必须 verified=true 才允许写。
+    """
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        sec = cfg.section("mux")
+        self.enabled = bool(sec.get("enabled", True))
+        pattern = sec.get(
+            "var_glob",
+            "/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593",
+        )
+        self.path = (glob.glob(pattern) or [""])[0]
+        self.offset = int(sec.get("offset", 0x66))
+        self.verified = bool(sec.get("verified", False))
+        self.v_direct = int(sec.get("direct", 0x01))
+        self.v_hybrid = int(sec.get("hybrid", 0x00))
+
+    @property
+    def available(self) -> bool:
+        return self.enabled and bool(self.path) and os.path.exists(self.path)
+
+    @property
+    def error(self) -> str:
+        return "" if self.available else f"找不到 MUX 变量（{self.path or 'glob 未命中'}）"
+
+    # ---------------------------------------------------------------- 读 --
+    def read_raw(self) -> bytes:
+        with open(self.path, "rb") as fh:
+            return fh.read()
+
+    def byte_at(self, offset: int) -> int | None:
+        try:
+            data = self.read_raw()
+        except OSError:
+            return None
+        return data[offset] if len(data) > offset else None
+
+    def _snap_dir(self) -> Path:
+        from .core import state_dir
+        d = state_dir(self.cfg) / "mux-snapshots"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def snapshots(self) -> dict[str, bytes]:
+        """每种模式最新的那份快照。"""
+        out: dict[str, bytes] = {}
+        for f in sorted(self._snap_dir().glob("*.bin"), key=os.path.getmtime):
+            mode = f.name.split("-")[0]
+            if mode in ("direct", "hybrid"):
+                out[mode] = f.read_bytes()
+        return out
+
+    def diff_positions(self) -> list[int]:
+        snaps = self.snapshots()
+        if len(snaps) < 2:
+            return []
+        a, b = list(snaps.values())[:2]
+        if len(a) != len(b):
+            return []
+        return [i for i in range(len(a)) if a[i] != b[i]]
+
+    def current(self) -> str:
+        """变量当前对应哪种模式：跟快照在"已知会变的位置"上比对。"""
+        if not self.available:
+            return "unknown"
+        try:
+            data = self.read_raw()
+        except OSError:
+            return "unknown"
+        snaps = self.snapshots()
+        pos = self.diff_positions()
+        if snaps and pos:
+            for mode, snap in snaps.items():
+                if len(snap) == len(data) and all(data[i] == snap[i] for i in pos):
+                    return mode
+            return "unknown"
+        # 没有快照：未标定时不把单字节当可信结论
+        if not self.verified:
+            return "unknown"
+        val = data[self.offset] if len(data) > self.offset else None
+        if val == self.v_direct:
+            return "direct"
+        if val == self.v_hybrid:
+            return "hybrid"
+        return f"unknown(0x{val:02X})" if val is not None else "unknown"
+
+    # ------------------------------------------------------------- 快照 --
+    def snapshot(self, mode: str) -> Step:
+        if not self.available:
+            return Step("MUX snapshot", False, self.error)
+        if mode not in ("direct", "hybrid"):
+            return Step("MUX snapshot", False, f"当前模式为 {mode}，仅支持在 direct 或 hybrid 下采集快照")
+        data = self.read_raw()
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        p = self._snap_dir() / f"{mode}-{ts}.bin"
+        p.write_bytes(data)
+        return Step("MUX snapshot", True, f"{mode} → {p.name}（{len(data)} B）")
+
+    def diff(self) -> Step:
+        snaps = self.snapshots()
+        if len(snaps) < 2:
+            return Step("MUX diff", False,
+                        f"只有 {list(snaps)} 的快照；需要在两种模式下各跑一次 snapshot")
+        modes = list(snaps)
+        a, b = snaps[modes[0]], snaps[modes[1]]
+        if len(a) != len(b):
+            return Step("MUX diff", False, f"两份快照长度不同：{len(a)} vs {len(b)}")
+        diffs = [i for i in range(len(a)) if a[i] != b[i]]
+        if not diffs:
+            return Step("MUX diff", False, "两份快照完全相同——变量可能不是模式位")
+        lines = [f"{modes[0]} vs {modes[1]}：{len(diffs)} 处不同"]
+        for i in diffs[:16]:
+            lines.append(f"  文件偏移 0x{i:02X} (payload 0x{i - 4:02X}): "
+                         f"{modes[0]}=0x{a[i]:02X}  {modes[1]}=0x{b[i]:02X}")
+        if len(diffs) > 16:
+            lines.append(f"  …还有 {len(diffs) - 16} 处")
+        lines.append("")
+        lines.append("→ 切换模式时只会改动上面这些位置，其余字节一律不动。")
+        lines.append(f"→ 当前记录的模式：{self.current()}")
+        return Step("MUX diff", True, "\n".join(lines))
+
+    # -------------------------------------------------------------- 计划 --
+    def plan(self, mode: str) -> tuple[list[tuple[int, int]], str]:
+        """返回 (要改的 [(offset, value)], 来源说明)。不写任何东西。"""
+        if mode not in ("direct", "hybrid"):
+            return [], "mode 只能是 direct / hybrid"
+        snaps = self.snapshots()
+        if mode in snaps:
+            cur = self.read_raw()
+            tgt = snaps[mode]
+            if len(tgt) != len(cur):
+                return [], f"快照长度 {len(tgt)} 与变量长度 {len(cur)} 不符"
+            patch = [(i, tgt[i]) for i in range(len(cur)) if tgt[i] != cur[i]]
+            return patch, f"快照 {mode}（{len(patch)} 处改动）"
+        # 无快照 → 单字节模式，必须标定过
+        if not self.verified:
+            return [], (f"没有 {mode} 的快照，且单字节模式未标定（verified=false）；"
+                        f"先在 {mode} 模式下跑一次 `jlpower mux snapshot`")
+        val = {"direct": self.v_direct, "hybrid": self.v_hybrid}[mode]
+        return [(self.offset, val)], f"单字节 offset=0x{self.offset:02X}"
+
+    # ---------------------------------------------------------------- 写 --
+    def _backup(self, data: bytes) -> Path | None:
+        from .core import state_dir
+        try:
+            d = state_dir(self.cfg) / "mux-backups"
+            d.mkdir(parents=True, exist_ok=True)
+            bios = read_text("/sys/class/dmi/id/bios_version").replace("/", "_")
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            p = d / f"{bios}-{ts}.bin"
+            p.write_bytes(data)
+            (d / "latest.bin").write_bytes(data)
+            return p
+        except OSError as exc:
+            log().warning("MUX 备份失败: %s", exc)
+            return None
+
+    def set_mode(self, mode: str, dry_run: bool = False) -> Step:
+        label = f"MUX -> {mode}"
+        if not self.available:
+            return Step(label, False, self.error)
+        patch, why = self.plan(mode)
+        if not patch:
+            if self.current() == mode:
+                return Step(label, True, "已经是目标模式")
+            return Step(label, False, why)
+
+        data = bytearray(self.read_raw())
+        for off, val in patch:
+            data[off] = val
+        preview = ", ".join(f"0x{o:02X}:0x{data[o]:02X}" for o, _ in patch[:6])
+        if dry_run:
+            return Step(label, True, f"dry-run：将改 {len(patch)} 处（{preview}），来源 {why}")
+
+        backup = self._backup(bytes(self.read_raw()))
+        subprocess.run(["chattr", "-i", self.path], capture_output=True, check=False)
+        try:
+            with open(self.path, "wb") as fh:
+                fh.write(bytes(data))
+        except OSError as exc:
+            subprocess.run(["chattr", "+i", self.path], capture_output=True, check=False)
+            return Step(label, False, f"写 EFI 变量失败: {exc}")
+
+        time.sleep(0.05)
+        ok = True
+        try:
+            back = self.read_raw()
+        except OSError as exc:
+            ok = False
+            back = b""
+            detail = f"读回失败: {exc}"
+        if ok:
+            bad = [off for off, _ in patch if len(back) <= off or back[off] != data[off]]
+            ok = not bad
+            detail = (f"改 {len(patch)} 处（{preview}），读回一致，重启后生效"
+                      if ok else f"读回不符，位置 {[hex(b) for b in bad[:5]]}")
+        subprocess.run(["chattr", "+i", self.path], capture_output=True, check=False)
+        if backup and ok:
+            detail += f"；备份 {backup.name}"
+        return Step(label, ok, detail, )
+
+    def restore_latest(self, dry_run: bool = False) -> Step:
+        from .core import state_dir
+        if not self.available:
+            return Step("MUX restore", False, self.error)
+        p = state_dir(self.cfg) / "mux-backups" / "latest.bin"
+        if not p.exists():
+            return Step("MUX restore", False, "没有备份文件")
+        saved = p.read_bytes()
+        try:
+            cur = self.read_raw()
+        except OSError as exc:
+            return Step("MUX restore", False, f"读当前 EFI 变量失败: {exc}")
+        if len(saved) != len(cur):
+            return Step("MUX restore", False,
+                        f"备份长度 {len(saved)} 与变量长度 {len(cur)} 不符，拒绝写入")
+        if dry_run:
+            return Step("MUX restore", True, f"dry-run：将写入 {len(saved)} 字节备份")
+        subprocess.run(["chattr", "-i", self.path], capture_output=True, check=False)
+        try:
+            with open(self.path, "wb") as fh:
+                fh.write(saved)
+        except OSError as exc:
+            subprocess.run(["chattr", "+i", self.path], capture_output=True, check=False)
+            return Step("MUX restore", False, str(exc))
+        time.sleep(0.05)
+        try:
+            back = self.read_raw()
+        except OSError as exc:
+            subprocess.run(["chattr", "+i", self.path], capture_output=True, check=False)
+            return Step("MUX restore", False, f"写后读回失败: {exc}")
+        subprocess.run(["chattr", "+i", self.path], capture_output=True, check=False)
+        if back != saved:
+            return Step("MUX restore", False, "读回与备份不一致，请检查其它历史备份")
+        return Step("MUX restore", True, f"已恢复 {p.name}（读回校验一致），重启后生效")
+
+
+# ============================================================== CPU ==========
+class CpuBackend:
+    """amd-pstate-epp 的 EPP / boost / 频率上限，以及可选的 ryzenadj PPT。"""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        sec = cfg.section("cpu")
+        self.boost_path = sec.get("boost_path", "/sys/devices/system/cpu/cpufreq/boost")
+        self.ryzenadj = sec.get("ryzenadj", "ryzenadj")
+        self.co_owner = sec.get("co_owner", "os")
+        self._orig: dict[str, Any] = {}
+
+    # -- 枚举 -------------------------------------------------------------
+    @staticmethod
+    def policies() -> list[str]:
+        return sorted(glob.glob("/sys/devices/system/cpu/cpufreq/policy*"))
+
+    def epp_choices(self) -> list[str]:
+        for pol in self.policies():
+            p = Path(pol) / "energy_performance_available_preferences"
+            if p.exists():
+                return read_text(p).split()
+        return []
+
+    def info(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "driver": "",
+            "governor": "",
+            "epp": [],
+            "boost": None,
+            "cur_mhz": 0,
+            "max_mhz": 0,
+            "scaling_max_mhz": 0,
+            "policies": len(self.policies()),
+        }
+        pols = self.policies()
+        if not pols:
+            return out
+        p0 = Path(pols[0])
+        try:
+            out["driver"] = read_text(p0 / "scaling_driver")
+        except OSError:
+            pass
+        try:
+            out["governor"] = read_text(p0 / "scaling_governor")
+        except OSError:
+            pass
+        epps = []
+        for pol in pols:
+            try:
+                epps.append(read_text(Path(pol) / "energy_performance_preference"))
+            except OSError:
+                pass
+        out["epp"] = sorted(set(epps))
+        try:
+            out["boost"] = int(read_text(self.boost_path))
+        except (OSError, ValueError):
+            pass
+        try:
+            out["cur_mhz"] = int(read_text(p0 / "scaling_cur_freq")) // 1000
+        except (OSError, ValueError):
+            pass
+        try:
+            out["max_mhz"] = int(read_text(p0 / "cpuinfo_max_freq")) // 1000
+        except (OSError, ValueError):
+            pass
+        try:
+            out["scaling_max_mhz"] = int(read_text(p0 / "scaling_max_freq")) // 1000
+        except (OSError, ValueError):
+            pass
+        return out
+
+    # -- 写 ---------------------------------------------------------------
+    def set_epp(self, value: str) -> Step:
+        if value not in self.epp_choices():
+            return Step(f"CPU.epp={value}", False, f"不支持，可选 {self.epp_choices()}")
+        failed = []
+        for pol in self.policies():
+            try:
+                write_text(Path(pol) / "energy_performance_preference", value)
+            except OSError as exc:
+                failed.append(f"{os.path.basename(pol)}:{exc}")
+        if failed:
+            return Step(f"CPU.epp={value}", False, "; ".join(failed[:3]))
+        return Step(f"CPU.epp={value}", True, f"{len(self.policies())} 个 policy")
+
+    def set_boost(self, on: bool) -> Step:
+        try:
+            write_text(self.boost_path, 1 if on else 0)
+            back = int(read_text(self.boost_path))
+            if bool(back) != bool(on):
+                return Step(f"CPU.boost={int(on)}", False, f"读回 {back}")
+            return Step(f"CPU.boost={int(on)}", True, "")
+        except (OSError, ValueError) as exc:
+            return Step(f"CPU.boost={int(on)}", False, str(exc))
+
+    def set_max_mhz(self, mhz: int) -> Step:
+        pols = self.policies()
+        if not pols:
+            return Step("CPU.max_freq", False, "没有 cpufreq policy")
+        if mhz <= 0:
+            # 0 = 解除限制，恢复到硬件上限
+            ok_cnt = 0
+            for pol in pols:
+                try:
+                    hw = int(read_text(Path(pol) / "cpuinfo_max_freq"))
+                    write_text(Path(pol) / "scaling_max_freq", hw)
+                    ok_cnt += 1
+                except (OSError, ValueError):
+                    pass
+            if ok_cnt == 0:
+                return Step("CPU.max_freq=不限", False, "写入失败")
+            return Step("CPU.max_freq=不限", True, "")
+        target = mhz * 1000
+        clamped = []
+        for pol in pols:
+            try:
+                hw = int(read_text(Path(pol) / "cpuinfo_max_freq"))
+                mn = int(read_text(Path(pol) / "cpuinfo_min_freq"))
+                val = clamp(target, mn, hw)
+                write_text(Path(pol) / "scaling_max_freq", val)
+                clamped.append(val)
+            except (OSError, ValueError):
+                pass
+        if not clamped:
+            return Step(f"CPU.max_freq={mhz}MHz", False, "写入失败")
+        eff = max(clamped) // 1000
+        return Step(f"CPU.max_freq={mhz}MHz", True, f"实际 {eff}MHz")
+
+    def apply_ppt(self, ppt: dict[str, Any] | None) -> Step:
+        if not ppt:
+            return Step("CPU.ppt", True, "不限制", skipped=True)
+        if not shutil.which(self.ryzenadj):
+            return Step("CPU.ppt", False, "未安装 ryzenadj（AUR: ryzenadj）")
+        args = [self.ryzenadj]
+        mapping = {"stapm": "--stapm-limit", "fast": "--fast-limit",
+                   "slow": "--slow-limit", "tctl": "--tctl-temp"}
+        for key, flag in mapping.items():
+            if key in ppt and ppt[key]:
+                val = int(ppt[key])
+                args.append(f"{flag}={val}" if key == "tctl" else f"{flag}={val * 1000}")
+        if len(args) == 1:
+            return Step("CPU.ppt", True, "空配置", skipped=True)
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return Step("CPU.ppt", False, str(exc))
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode != 0:
+            return Step("CPU.ppt", False, out[-400:] or f"exit {r.returncode}")
+        return Step("CPU.ppt", True, " ".join(args[1:]))
+
+    def apply_co(self, offset: int | None) -> Step:
+        """曲线降压（Curve Optimizer 全核偏移）。负值 = 降压。"""
+        if offset is None:
+            return Step("CPU.co", True, "未配置", skipped=True)
+        if self.co_owner == "bios":
+            return Step("CPU.co", True, "由 BIOS 管理，OS 侧不写", skipped=True)
+        if not shutil.which(self.ryzenadj):
+            return Step(f"CPU.co={offset}", False, "未安装 ryzenadj")
+        try:
+            r = subprocess.run([self.ryzenadj, f"--set-coall={int(offset)}"],
+                               capture_output=True, text=True, timeout=25)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return Step(f"CPU.co={offset}", False, str(exc))
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode != 0:
+            return Step(f"CPU.co={offset}", False, out[-300:] or f"exit {r.returncode}")
+        return Step(f"CPU.co={offset}", True, "已写 SMU（重启后失效，由 daemon 每次重放）")
+
+    def ryzenadj_info(self) -> dict[str, Any]:
+        if not shutil.which(self.ryzenadj):
+            return {"installed": False}
+        try:
+            r = subprocess.run([self.ryzenadj, "-i"], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"installed": True, "error": str(exc)}
+        out = r.stdout + r.stderr
+        data: dict[str, Any] = {"installed": True, "raw": out.strip()[:2000]}
+        for key, pat in (("stapm_mw", r"STAPM LIMIT\s*\|?\s*([\d.]+)"),
+                         ("fast_mw", r"FAST LIMIT\s*\|?\s*([\d.]+)"),
+                         ("slow_mw", r"SLOW LIMIT\s*\|?\s*([\d.]+)"),
+                         ("tctl_c", r"TCTL TEMP\s*\|?\s*([\d.]+)")):
+            m = re.search(pat, out)
+            if m:
+                data[key] = float(m.group(1))
+        return data
+
+
+# ============================================================== GPU ==========
+class GpuBackend:
+    """dGPU：Dynamic Boost(nvidia-powerd) 与 cTGP 偏移。
+
+    Blackwell 移动端 nvidia-smi -pl 被固件拒绝，TGP 的真实旋钮在 EC；
+    优先用 uniwill-laptop 暴露的 ctgp_offset，没有则直接写 EC 0x0744。
+    """
+
+    CTGP_EC_REG = 0x0744  # uniwill-laptop 驱动 init 时写入的 CTGP offset
+
+    def __init__(self, cfg: Config, ec: ECBackend):
+        self.cfg = cfg
+        self.ec = ec
+        sec = cfg.section("gpu")
+        self.service = sec.get("powerd_service", "nvidia-powerd.service")
+        self.ctgp_max = int(sec.get("ctgp_max", 60))
+        # 直接写 EC 0x0744 属于未经驱动确认的实验路径，默认关闭
+        self.ec_fallback = bool(sec.get("ec_fallback", False))
+        self._ctgp_path: str | None | bool = False
+
+    # -- 探测 -------------------------------------------------------------
+    def ctgp_path(self) -> str | None:
+        if self._ctgp_path is not False:
+            return self._ctgp_path  # type: ignore[return-value]
+        cands: list[str] = []
+        for root in ("/sys/devices/platform", "/sys/bus/platform/devices"):
+            cands += glob.glob(f"{root}/*/ctgp_offset")
+        for extra in ("/sys/bus/acpi/devices/UNIW0001:00",):
+            cands += glob.glob(f"{extra}/ctgp_offset")
+        self._ctgp_path = cands[0] if cands else None
+        return self._ctgp_path
+
+    @staticmethod
+    def nvidia_smi() -> dict[str, Any]:
+        exe = shutil.which("nvidia-smi")
+        if not exe:
+            return {"present": False}
+        ps = GpuBackend.power_state()
+        if ps in ("D3hot", "D3cold"):
+            return {"present": True, "power_state": ps, "suspended": True}
+        q = ("name,power.draw,enforced.power.limit,power.max_limit,power.default_limit,"
+             "temperature.gpu,utilization.gpu,display_active")
+        try:
+            r = subprocess.run([exe, f"--query-gpu={q}", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"present": True, "error": str(exc)}
+        line = (r.stdout or "").strip().splitlines()
+        if not line:
+            return {"present": True, "error": (r.stderr or "无输出").strip()[:300]}
+        parts = [p.strip() for p in line[0].split(",")]
+        keys = ["name", "power_w", "limit_w", "max_limit_w", "default_limit_w",
+                "temp_c", "util_pct", "display_active"]
+        out: dict[str, Any] = {"present": True}
+        for k, v in zip(keys, parts):
+            if k == "name":
+                out[k] = v
+                continue
+            m = re.match(r"-?[\d.]+", v)
+            out[k] = float(m.group()) if m else v
+        return out
+
+    @staticmethod
+    def power_state() -> str:
+        try:
+            return read_text("/sys/bus/pci/devices/0000:01:00.0/power_state")
+        except OSError:
+            return "unknown"
+
+    @staticmethod
+    def driver_params() -> dict[str, str]:
+        out: dict[str, str] = {}
+        p = "/proc/driver/nvidia/params"
+        if not os.path.exists(p):
+            return out
+        for line in read_text(p).splitlines():
+            if ":" in line:
+                k, _, v = line.partition(":")
+                out[k.strip()] = v.strip()
+        return out
+
+    # -- 动作 -------------------------------------------------------------
+    def set_powerd(self, on: bool) -> Step:
+        act = "start" if on else "stop"
+        try:
+            subprocess.run(["systemctl", act, self.service],
+                           capture_output=True, text=True, timeout=25)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return Step(f"GPU.powerd={on}", False, str(exc))
+        state = subprocess.run(["systemctl", "is-active", self.service],
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+        ok = (state == "active") if on else (state != "active")
+        return Step(f"GPU.powerd={on}", ok, f"状态 {state}")
+
+    def set_ctgp(self, offset: int) -> Step:
+        offset = clamp(int(offset), 0, self.ctgp_max)
+        path = self.ctgp_path()
+        if path:
+            try:
+                write_text(path, offset)
+                back = int(read_text(path))
+                if back != offset:
+                    return Step(f"GPU.ctgp={offset}", False, f"读回 {back}")
+                return Step(f"GPU.ctgp={offset}", True, f"sysfs {path}")
+            except (OSError, ValueError) as exc:
+                return Step(f"GPU.ctgp={offset}", False, f"sysfs 写失败: {exc}")
+        # 回退：直接写 EC（默认关闭，需配置显式开启）
+        if not self.ec_fallback:
+            return Step(f"GPU.ctgp={offset}", True,
+                        "无 ctgp_offset sysfs 且 EC 回退已关闭，跳过", skipped=True)
+        if self.ec.available:
+            step = self.ec.write_reg(self.CTGP_EC_REG, offset)
+            step.name = f"GPU.ctgp={offset}(EC)"
+            return step
+        return Step(f"GPU.ctgp={offset}", False, "既没有 ctgp_offset 也无法访问 EC")
+
+
+# ============================================================ detect =========
+class Detect:
+    def __init__(self, cfg: Config, ec: ECBackend, mux: MuxBackend):
+        self.cfg = cfg
+        self.ec = ec
+        self.mux = mux
+
+    def ac_online(self) -> bool | None:
+        try:
+            return read_text(self.cfg.get("general.ac_supply")) == "1"
+        except OSError:
+            return None
+
+    def battery(self) -> dict[str, Any]:
+        base = "/sys/class/power_supply/BAT0"
+        out: dict[str, Any] = {}
+        for key, f in (("capacity", "capacity"), ("status", "status")):
+            try:
+                v = read_text(f"{base}/{f}")
+                out[key] = int(v) if key == "capacity" else v
+            except (OSError, ValueError):
+                pass
+        try:
+            ch_now = int(read_text(f"{base}/charge_now"))
+            ch_full = int(read_text(f"{base}/charge_full"))
+            v_nom = int(read_text(f"{base}/voltage_min_design"))
+            out["energy_now_wh"] = round(ch_now / 1e6 * v_nom / 1e6, 2)
+            out["energy_full_wh"] = round(ch_full / 1e6 * v_nom / 1e6, 2)
+        except (OSError, ValueError):
+            pass
+        try:
+            out["power_w"] = round(int(read_text(f"{base}/power_now")) / 1e6, 2)
+        except (OSError, ValueError):
+            try:
+                out["power_w"] = round(abs(int(read_text(f"{base}/current_now"))) / 1e6
+                                       * int(read_text(f"{base}/voltage_now")) / 1e6, 2)
+            except (OSError, ValueError):
+                pass
+        return out
+
+    def displays(self) -> dict[str, Any]:
+        connected, eDP_owner = [], None
+        for conn in sorted(glob.glob("/sys/class/drm/card*-*")):
+            try:
+                if read_text(f"{conn}/status") != "connected":
+                    continue
+            except OSError:
+                continue
+            name = os.path.basename(conn)
+            connected.append(name)
+            if "-eDP-" in name:
+                card = name.split("-")[0]
+                try:
+                    dev = os.path.realpath(f"{conn}/device")
+                except OSError:
+                    dev = ""
+                eDP_owner = "nvidia" if "0000:01:00.0" in dev else ("igpu" if "0000:06:00.0" in dev else "?")
+                _ = card
+        return {"connected": connected, "edp_owner": eDP_owner,
+                "external": any(("HDMI" in c or "DP-" in c) and "eDP" not in c for c in connected)}
+
+    def mux_intent(self) -> str:
+        """EFI 变量里的值 = 下次重启后会生效的模式。"""
+        return self.mux.current()
+
+    def mux_actual(self) -> str:
+        """当前真正生效的模式：以内屏挂在谁身上为准。
+
+        写完 EFI 变量到重启之间，intent 已经变了但 actual 没变，
+        两者必须分开，否则会误报“已生效”。
+        """
+        owner = self.displays().get("edp_owner")
+        if owner == "nvidia":
+            return "direct"
+        if owner == "igpu":
+            return "hybrid"
+        return "unknown"
+
+    def thermals(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for h in glob.glob("/sys/class/hwmon/hwmon*"):
+            try:
+                name = read_text(f"{h}/name")
+            except OSError:
+                continue
+            if name == "k10temp":
+                for t in sorted(glob.glob(f"{h}/temp*_input")):
+                    try:
+                        lbl = read_text(t.replace("_input", "_label"))
+                    except OSError:
+                        lbl = os.path.basename(t)
+                    try:
+                        out[f"cpu_{lbl}"] = round(int(read_text(t)) / 1000, 1)
+                    except (OSError, ValueError):
+                        pass
+            elif name == "amdgpu" and "igpu_temp_c" not in out:
+                try:
+                    out["igpu_temp_c"] = round(int(read_text(f"{h}/temp1_input")) / 1000, 1)
+                except (OSError, ValueError):
+                    pass
+        return out
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "ac_online": self.ac_online(),
+            "battery": self.battery(),
+            "displays": self.displays(),
+            "mux": self.mux_actual(),
+            "mux_intent": self.mux_intent(),
+            "dgpu_power_state": GpuBackend.power_state(),
+            "thermals": self.thermals(),
+            "fans": self.ec.fan_level() if self.ec.available else {},
+        }

@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""jlpowerd 入口（systemd 调这个）。"""
+
+import os
+import sys
+
+_LIB = os.environ.get("JLPOWER_LIB", "/usr/lib/jlpower")
+if os.path.isdir(os.path.join(_LIB, "jlpower")):
+    sys.path.insert(0, _LIB)
+else:
+    _here = os.path.dirname(os.path.realpath(__file__))
+    sys.path.insert(0, os.path.abspath(os.path.join(_here, "..", "lib")))
+
+from jlpower.daemon import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

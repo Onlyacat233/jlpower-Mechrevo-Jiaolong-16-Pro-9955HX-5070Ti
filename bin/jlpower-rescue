@@ -1,0 +1,18 @@
+#!/bin/bash
+# 休眠后黑屏但系统仍活着时，通过 SSH 登录执行本脚本恢复图形界面。
+# 原理：重启显示管理器（plasmalogin），让 KWin/合成器重新初始化显示输出。
+set -u
+echo "== 当前状态 =="
+echo "  KWin:     $(pgrep -x kwin_wayland >/dev/null && echo 运行中 || echo 未运行)"
+echo "  plasmalogin: $(systemctl is-active plasmalogin 2>/dev/null)"
+echo "  dGPU:     $(cat /sys/bus/pci/devices/0000:01:00.0/power_state 2>/dev/null)"
+for c in /sys/class/drm/card*-*; do
+  [ -e "$c/status" ] || continue
+  s=$(cat "$c/status" 2>/dev/null)
+  [ "$s" = "connected" ] && echo "  显示: $(basename "$c") connected"
+done
+echo
+echo "== 重启显示管理器 =="
+systemctl restart plasmalogin 2>/dev/null || systemctl restart display-manager
+sleep 3
+echo "  完成。若屏幕仍黑，再执行：sudo reboot"

@@ -1,0 +1,36 @@
+#compdef jlpower-tune
+# jlpower-tune —— CPU 降压 / 功耗墙调优（jlpower 自动生成）
+
+_jlpower_tune() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s -A '-*' \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+            'status:现状与工具可用性'
+            'apply:写入 CO 偏移（负值=降压）'
+            'verify:写入并跑一轮完整验证'
+            'sweep:逐档扫描找稳定边界'
+            'burn:只压测不写 CO（BIOS 管 CO 时用）'
+            'reset:CO 归零'
+            'report:历史结果表'
+        )
+        _describe -t commands "jlpower-tune" subcmds
+        ;;
+    args)
+        case $words[1] in
+        apply) compadd -- -30 -25 -20 -15 -10 -5 0 ;;
+        verify) compadd -- -35 -30 -25 -20 -15 -10 --idle --load ;;
+        sweep) compadd -- --from --step --to --idle --load ;;
+        burn) compadd -- --idle --load --single ;;
+        esac
+        ;;
+    esac
+}
+
+_jlpower_tune "$@"

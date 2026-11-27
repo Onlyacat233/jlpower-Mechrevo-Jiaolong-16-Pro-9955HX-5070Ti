@@ -1,0 +1,19 @@
+# jlpower-tune —— CPU 降压 / 功耗墙调优（jlpower 自动生成）
+_jlpower_tune() {
+    local cur prev words cword
+    _init_completion || return
+    local subs="status apply verify sweep burn reset report"
+    local opts="--help"
+    if [[ $cword -le 1 ]]; then
+        COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
+        return
+    fi
+    case "${words[1]}" in
+        apply) COMPREPLY=($(compgen -W "-30 -25 -20 -15 -10 -5 0" -- "$cur")) ;;
+        verify) COMPREPLY=($(compgen -W "-35 -30 -25 -20 -15 -10 --idle --load" -- "$cur")) ;;
+        sweep) COMPREPLY=($(compgen -W "--from --step --to --idle --load" -- "$cur")) ;;
+        burn) COMPREPLY=($(compgen -W "--idle --load --single" -- "$cur")) ;;
+        *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
+    esac
+}
+complete -F _jlpower_tune jlpower-tune

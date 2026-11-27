@@ -1,0 +1,23 @@
+#compdef jlpowerd
+# jlpowerd —— 功耗守护进程（systemd 调用）（jlpower 自动生成）
+
+_jlpowerd() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+    '--etc[配置目录]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+
+        )
+        _describe -t commands "jlpowerd" subcmds
+        ;;
+    esac
+}
+
+_jlpowerd "$@"

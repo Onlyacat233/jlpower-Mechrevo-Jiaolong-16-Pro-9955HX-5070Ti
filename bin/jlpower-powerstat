@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""jlpower-powerstat —— 分源功耗统计。
+
+能测什么、怎么测：
+  CPU 包功耗   RAPL（/sys/class/powercap/intel-rapl:0/energy_uj，需 root）
+  独显功耗     nvidia-smi power.draw
+  核显功耗     amdgpu hwmon power1_input（仅 VDDGFX 轨，偏低）
+  整机功耗     电池放电时 = BAT0 电流×电压（唯一可信的"整机"读数）
+
+插电时没有可信的整机功耗来源（无墙插功率计），
+所以插电时输出"分量之和 + 平台估算"，并明确标注是估算。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+RAPL = "/sys/class/powercap/intel-rapl:0"
+BAT = "/sys/class/power_supply/BAT0"
+
+
+def rd(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def rapl_energy() -> int | None:
+    v = rd(f"{RAPL}/energy_uj")
+    return int(v) if v.isdigit() else None
+
+
+def rapl_range() -> int:
+    v = rd(f"{RAPL}/max_energy_range_uj")
+    return int(v) if v.isdigit() else 65532610987
+
+
+def dgpu_w() -> float | None:
+    if rd("/sys/bus/pci/devices/0000:01:00.0/power_state") in ("D3hot", "D3cold"):
+        return None
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=5)
+        return float(r.stdout.strip().splitlines()[0])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def igpu_w() -> float | None:
+    import glob
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        if rd(f"{h}/name") == "amdgpu":
+            v = rd(f"{h}/power1_input")
+            if v.isdigit():
+                return int(v) / 1e6
+    return None
+
+
+def bat() -> dict:
+    st = rd(f"{BAT}/status")
+    out = {"status": st}
+    if st == "Discharging":
+        i_raw, v_raw = rd(f"{BAT}/current_now"), rd(f"{BAT}/voltage_now")
+        try:
+            out["power_w"] = abs(int(i_raw)) / 1e6 * int(v_raw) / 1e6
+        except ValueError:
+            pass
+    out["capacity"] = rd(f"{BAT}/capacity")
+    return out
+
+
+def cpu_temp() -> float | None:
+    import glob
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        if rd(f"{h}/name") == "k10temp":
+            v = rd(f"{h}/temp1_input")
+            return int(v) / 1000 if v.isdigit() else None
+    return None
+
+
+def max_mhz() -> int:
+    import glob
+    best = 0
+    for f in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq"):
+        v = rd(f)
+        if v.isdigit():
+            best = max(best, int(v))
+    return best // 1000
+
+
+def profile_info() -> dict:
+    try:
+        with open("/run/jlpower/state.json") as f:
+            st = json.load(f)
+        return {"profile": st.get("profile", "?"), "auto": st.get("auto")}
+    except OSError:
+        return {"profile": "?", "auto": None}
+
+
+def sample(seconds: int, interval: float, platform_w: float,
+           progress: bool = False) -> dict:
+    rows = []
+    n_expected = max(1, int(seconds / interval))
+    prev_e, prev_t = rapl_energy(), time.time()
+    rng = rapl_range()
+    t_end = prev_t + seconds
+    while time.time() < t_end:
+        time.sleep(interval)
+        e, t = rapl_energy(), time.time()
+        cpu = None
+        if e is not None and prev_e is not None:
+            dt = t - prev_t
+            if dt > 0:
+                de = e - prev_e
+                if de < 0:
+                    de += rng
+                cpu = de / dt / 1e6
+        b = bat()
+        row = {
+            "t": datetime.now().strftime("%H:%M:%S"),
+            "cpu_w": round(cpu, 2) if cpu is not None else None,
+            "dgpu_w": (lambda v: round(v, 2) if v is not None else None)(dgpu_w()),
+            "igpu_w": (lambda v: round(v, 3) if v is not None else None)(igpu_w()),
+            "bat_w": round(b["power_w"], 2) if "power_w" in b else None,
+            "temp_c": cpu_temp(),
+            "mhz": max_mhz(),
+        }
+        parts = [v for v in (row["cpu_w"], row["dgpu_w"], row["igpu_w"]) if v is not None]
+        row["sum_w"] = round(sum(parts), 2)
+        row["est_total_w"] = (round(row["bat_w"], 2) if row["bat_w"] is not None
+                              else round(row["sum_w"] + platform_w, 2))
+        row["measured"] = "battery" if row["bat_w"] is not None else "estimate"
+        rows.append(row)
+        prev_e, prev_t = e, t
+        if progress:
+            cu = f"{row['cpu_w']:.1f}" if row["cpu_w"] is not None else "  —"
+            dg = f"{row['dgpu_w']:.1f}" if row["dgpu_w"] is not None else " —"
+            print(f"\r  采样 {len(rows)}/{n_expected}  CPU {cu}W  dGPU {dg}W  "
+                  f"最高 {row['mhz']}MHz   ", end="", file=sys.stderr, flush=True)
+    if progress:
+        print("\r" + " " * 70 + "\r", end="", file=sys.stderr, flush=True)
+    return {"rows": rows}
+
+
+def summarize(rows: list[dict]) -> dict:
+    if not rows:
+        return {}
+    def stat(key: str) -> dict | None:
+        vals = [r[key] for r in rows if r.get(key) is not None]
+        if not vals:
+            return None
+        return {"avg": round(sum(vals) / len(vals), 2), "min": min(vals), "max": max(vals)}
+    return {
+        "samples": len(rows),
+        "cpu_w": stat("cpu_w"),
+        "dgpu_w": stat("dgpu_w"),
+        "igpu_w": stat("igpu_w"),
+        "total_w": stat("est_total_w"),
+        "bat_w": stat("bat_w"),
+        "temp_c": stat("temp_c"),
+        "mhz": stat("mhz"),
+        "measured": rows[-1].get("measured"),
+    }
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="jlpower-powerstat", description="分源功耗统计")
+    ap.add_argument("-d", "--seconds", type=int, default=30, help="采样时长，默认 30 秒")
+    ap.add_argument("-i", "--interval", type=float, default=1.0, help="采样间隔，默认 1 秒")
+    ap.add_argument("--platform", type=float, default=None,
+                    help="插电时估算用的平台固定开销 (W)；默认读配置，缺省 10")
+    ap.add_argument("--calibrate", action="store_true",
+                    help="在电池供电下实测并写入平台开销（需拔电）")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--save", action="store_true", help="存到 /var/lib/jlpower/power-stats.jsonl")
+    ap.add_argument("--live", action="store_true", help="逐行打印采样")
+    ap.add_argument("-q", "--quiet", action="store_true", help="不显示采样进度")
+    args = ap.parse_args(argv)
+    if args.interval <= 0:
+        print("错误：采样间隔 (-i/--interval) 必须大于 0", file=sys.stderr)
+        return 2
+
+    if rapl_energy() is None:
+        print("提示：读不到 RAPL（需要 root 或 udev 放权），本次不统计 CPU 功耗，"
+              "其余项照常采集", file=sys.stderr)
+    # 平台开销：优先命令行，其次配置
+    if args.platform is None:
+        try:
+            import pathlib as _pl, sys as _s
+            _repo_lib = str(_pl.Path(__file__).resolve().parent.parent / "lib")
+            for _p in (_repo_lib, "/usr/lib/jlpower"):
+                if os.path.isdir(_p) and _p not in _s.path:
+                    _s.path.insert(0, _p)
+            from jlpower.core import load_config
+            args.platform = float(load_config("/etc/jlpower").get("general.platform_overhead_w", 10.0))
+        except Exception:  # noqa: BLE001
+            args.platform = 10.0
+
+    info = profile_info()
+    print(f"档位 {info['profile']}  |  采样 {args.seconds}s（间隔 {args.interval}s）"
+          f"  |  电池 {rd(f'{BAT}/status')} {rd(f'{BAT}/capacity')}%")
+    show_progress = (not args.json) and (not args.live) and (not args.quiet) \
+        and sys.stderr.isatty()
+    res = sample(args.seconds, args.interval, args.platform, progress=show_progress)
+    rows = res["rows"]
+    summ = summarize(rows)
+
+    if args.live and rows:
+        print(f"\n{'时间':<10}{'CPU':>8}{'dGPU':>8}{'iGPU':>8}{'合计':>9}{'来源':>11}")
+        for r in rows:
+            dg = f"{r['dgpu_w']:>7.1f}W" if r["dgpu_w"] is not None else "      —"
+            ig = f"{r['igpu_w']:>7.2f}W" if r["igpu_w"] is not None else "      —"
+            cu = f"{r['cpu_w']:>7.1f}W" if r["cpu_w"] is not None else "      —"
+            print(f"{r['t']:<10}{cu}{dg}{ig}"
+                  f"{r['est_total_w']:>8.1f}W{r['measured']:>11}")
+
+    if args.json:
+        print(json.dumps({"profile": info, "summary": summ, "rows": rows}, ensure_ascii=False, indent=1))
+    else:
+        def line(label, key, unit="W"):
+            s = summ.get(key)
+            if not s:
+                return f"  {label:<10} 无数据"
+            return f"  {label:<10} 平均 {s['avg']:>7.2f}{unit}   最小 {s['min']:>7.2f}   最大 {s['max']:>7.2f}"
+        print("\n汇总：")
+        print(line("CPU 包", "cpu_w"))
+        print(line("独显", "dgpu_w"))
+        print(line("核显", "igpu_w"))
+        print(line("整机", "total_w"))
+        print(line("温度", "temp_c", "℃"))
+        print(line("最高频率", "mhz", "MHz"))
+        print(f"\n  整机来源: {'电池实测' if summ.get('measured') == 'battery' else '分量估算（无墙插表，插电时不可实测）'}")
+
+    if args.calibrate:
+        b = bat()
+        if b.get("status") != "Discharging":
+            print("\n✗ 校准需要拔掉电源（当前 %s）" % b.get("status"), file=sys.stderr)
+            return 2
+        parts = [r for r in rows if r.get("cpu_w") is not None]
+        if not parts or not summ.get("total_w"):
+            print("\n✗ 校准需要有效的 CPU 与整机采样数据（请用 sudo 且时长 > 0）", file=sys.stderr)
+            return 2
+        overhead = summ["total_w"]["avg"] - (
+            (summ.get("cpu_w") or {}).get("avg", 0)
+            + (summ.get("dgpu_w") or {}).get("avg", 0)
+            + (summ.get("igpu_w") or {}).get("avg", 0))
+        print(f"\n校准结果：")
+        print(f"  电池实测整机 : {summ['total_w']['avg']:.1f} W")
+        print(f"  CPU+dGPU+iGPU: {(summ.get('cpu_w') or {}).get('avg',0) + (summ.get('dgpu_w') or {}).get('avg',0) + (summ.get('igpu_w') or {}).get('avg',0):.1f} W")
+        print(f"  → 平台开销  : {overhead:.1f} W")
+        if args.save:
+            import pathlib as _pl, re as _re, shutil as _sh
+            pth = _pl.Path("/etc/jlpower/jlpower.toml")
+            txt = pth.read_text(encoding="utf-8")
+            _sh.copy2(pth, pth.with_suffix(".toml.bak"))
+            if _re.search(r"(?m)^platform_overhead_w\b", txt):
+                txt = _re.sub(r"(?m)^platform_overhead_w.*$",
+                              f"platform_overhead_w = {overhead:.1f}", txt)
+            else:
+                txt = txt.replace("[general]", f"[general]\nplatform_overhead_w = {overhead:.1f}", 1)
+            tmp = pth.with_suffix(".toml.tmp")
+            tmp.write_text(txt, encoding="utf-8")
+            tmp.replace(pth)
+            print("  已写入 /etc/jlpower/jlpower.toml（已备份 .toml.bak，之后插电估算会用它）")
+        return 0
+
+    if args.save:
+        os.makedirs("/var/lib/jlpower", exist_ok=True)
+        mux_val = "?"
+        for c in __import__("glob").glob("/sys/class/drm/card*-eDP-*"):
+            if rd(c + "/status") == "connected":
+                dev = os.path.realpath(c + "/device")
+                if "01:00.0" in dev:
+                    mux_val = "direct"
+                elif "06:00.0" in dev:
+                    mux_val = "hybrid"
+                break
+        rec = {"at": datetime.now().isoformat(timespec="seconds"), "profile": info,
+               "mux": mux_val,
+               "summary": summ}
+        with open("/var/lib/jlpower/power-stats.jsonl", "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print("  已保存到 /var/lib/jlpower/power-stats.jsonl")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

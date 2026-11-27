@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""jlpower-top —— 各部件功耗实时 TUI（q 退出，r 重置曲线）。"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import fcntl
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from collections import deque
+
+RAPL_PKG = "/sys/class/powercap/intel-rapl:0/energy_uj"
+RAPL_CORE = "/sys/class/powercap/intel-rapl:0:0/energy_uj"
+RAPL_RANGE = 65532610987
+BAT = "/sys/class/power_supply/BAT0"
+EC_ACPI = "/proc/acpi/call"
+BLOCKS = "▁▂▃▄▅▆▇█"
+SPARK_N = 48
+HIST = {k: deque(maxlen=SPARK_N) for k in ("cpu", "dgpu", "total")}
+BAT_HIST: deque = deque(maxlen=400)      # (时间戳, Wh) 用于能量差分
+SNAP: dict = {}
+LAST_ERR: str = ""
+LOCK = threading.Lock()
+STOP = False
+EC_MODE = {0xA0: "办公", 0x20: "均衡", 0x30: "狂暴", 0x00: "内部0", 0x10: "内部1"}
+
+
+def rd(p: str) -> str:
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def num(p: str):
+    try:
+        return float(rd(p))
+    except ValueError:
+        return None
+
+
+def hwmon(name: str):
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        if rd(f"{h}/name") == name:
+            return h
+    return None
+
+
+def drm_owner() -> str:
+    for c in glob.glob("/sys/class/drm/card*-eDP-*"):
+        if rd(f"{c}/status") == "connected":
+            dev = os.path.realpath(f"{c}/device")
+            return "direct" if "01:00.0" in dev else ("hybrid" if "06:00.0" in dev else "?")
+    return "?"
+
+
+_EC_LOCK = "/run/jlpower/ec.lock"
+
+
+def _platform_overhead() -> float:
+    try:
+        etc = os.environ.get("JLPOWER_ETC", "/etc/jlpower")
+        with open(os.path.join(etc, "jlpower.toml"), "rb") as fh:
+            cfg = tomllib.load(fh)
+        return float((cfg.get("general") or {}).get("platform_overhead_w", 10.0))
+    except (OSError, tomllib.TOMLDecodeError, ValueError):
+        return 10.0
+
+
+def ec_read(addr: int):
+    if os.geteuid() != 0 or not os.path.exists(EC_ACPI):
+        return None
+    try:
+        os.makedirs(os.path.dirname(_EC_LOCK), exist_ok=True)
+        with open(_EC_LOCK, "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                with open(EC_ACPI, "w") as f:
+                    f.write(f"\\_SB.INOU.ECRR 0x{addr:04X}")
+                raw = rd(EC_ACPI).replace("\x00", "").strip()
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+        return int(raw, 16) if raw.lower().startswith("0x") else None
+    except (OSError, ValueError):
+        return None
+
+
+_prev = {"pkg": None, "core": None, "t": None}
+
+
+def collect() -> dict:
+    now = time.time()
+    pkg, core = num(RAPL_PKG), num(RAPL_CORE)
+    cpu_w = core_w = None
+    if _prev["t"] is not None:
+        dt = now - _prev["t"]
+        if dt > 0:
+            if _prev["pkg"] is not None and pkg is not None:
+                dp = pkg - _prev["pkg"]
+                if dp < 0:
+                    dp += RAPL_RANGE
+                cpu_w = round(dp / dt / 1e6, 2)
+            if _prev["core"] is not None and core is not None:
+                dc = core - _prev["core"]
+                if dc < 0:
+                    dc += RAPL_RANGE
+                core_w = round(dc / dt / 1e6, 2)
+    if pkg is not None or core is not None:
+        _prev.update(
+            pkg=pkg if pkg is not None else _prev["pkg"],
+            core=core if core is not None else _prev["core"],
+            t=now,
+        )
+
+    dg = {}
+    if rd("/sys/bus/pci/devices/0000:01:00.0/power_state") in ("D3hot", "D3cold"):
+        dg = {"throttle": rd("/sys/bus/pci/devices/0000:01:00.0/power_state")}
+    else:
+        try:
+            q = ("power.draw,temperature.gpu,clocks.current.sm,clocks.current.memory,"
+                 "clocks.current.video,utilization.gpu,utilization.memory,"
+                 "utilization.encoder,utilization.decoder,memory.used,memory.total,"
+                 "pcie.link.gen.current,pcie.link.width.current,clocks_event_reasons.active,"
+                 "enforced.power.limit,power.max_limit")
+            out = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=3).stdout.strip()
+            v = [x.strip() for x in out.split(",")]
+            def _f(i):
+                try:
+                    return float(v[i])
+                except (ValueError, IndexError):
+                    return None
+            dg = {"power": _f(0), "temp": _f(1), "clock": _f(2), "mem": _f(3), "video": _f(4),
+                  "util": _f(5), "util_mem": _f(6), "enc": _f(7), "dec": _f(8),
+                  "vram_used": _f(9), "vram_total": _f(10),
+                  "pcie_gen": _f(11), "pcie_width": _f(12),
+                  "throttle": v[13] if len(v) > 13 else "?",
+                  "limit_w": _f(14), "max_limit_w": _f(15)}
+        except Exception:  # noqa: BLE001
+            pass
+
+    ig = hwmon("amdgpu")
+    _ig_p = num(f"{ig}/power1_input") if ig else None
+    igpu = round(_ig_p / 1e6, 3) if _ig_p is not None else None
+    igpu_busy = None
+    for card in glob.glob("/sys/class/drm/card[0-9]"):
+        p2 = f"{card}/device/gpu_busy_percent"
+        if os.path.exists(p2):
+            igpu_busy = int(num(p2) or 0)
+            break
+    igpu_sclk = None
+    for card in glob.glob("/sys/class/drm/card[0-9]"):
+        f2 = f"{card}/device/pp_dpm_sclk"
+        if os.path.exists(f2):
+            for line in rd(f2).splitlines():
+                if "*" in line:
+                    igpu_sclk = line.split(":")[1].strip()
+            break
+
+    st = rd(f"{BAT}/status")
+    i, v = num(f"{BAT}/current_now"), num(f"{BAT}/voltage_now")
+    ch_now, ch_full = num(f"{BAT}/charge_now"), num(f"{BAT}/charge_full")
+    v_design = num(f"{BAT}/voltage_min_design")
+    bat = {"status": st, "cap": num(f"{BAT}/capacity"), "w": None, "measured": False,
+           "volt": round((num(f"{BAT}/voltage_now") or 0) / 1e6, 2),
+           "amp": round(abs(num(f"{BAT}/current_now") or 0) / 1e6, 2),
+           "cycles": num(f"{BAT}/cycle_count")}
+
+    # 剩余电量与续航估算（能量 = 电荷 × 电压）
+    # 注意：电流为 0（充满/刚插电）时 pw 为 None，不能参与运算，
+    # 否则 round(None) 会抛异常，采样线程每轮崩溃 → 界面永远停在"采集中"。
+    if ch_now and v:
+        # 用额定电压而非实时电压：否则满电（16.8V）会算出 87Wh，超过电池标称 80Wh
+        vn = (v_design or v) / 1e6
+        e_now = ch_now / 1e6 * vn               # Wh
+        e_full = (ch_full / 1e6 * vn) if ch_full else None
+        bat["energy_wh"] = round(e_now, 2)
+        bat["energy_full_wh"] = round(e_full, 2) if e_full else None
+        # 能量差分法：比瞬时采样准（实测瞬时平均 34.3W vs 实际 37.8W）
+        pw = None
+        if st != _prev.get("bat_status"):
+            BAT_HIST.clear()
+            _prev["bat_w"] = None
+            _prev["bat_status"] = st
+        now_t = time.time()
+        if st in ("Discharging", "Charging"):
+            BAT_HIST.append((now_t, float(e_now)))
+            while len(BAT_HIST) > 2 and now_t - BAT_HIST[0][0] > 600:
+                BAT_HIST.popleft()
+            if len(BAT_HIST) >= 2 and now_t - BAT_HIST[0][0] >= 180:
+                dt = now_t - BAT_HIST[0][0]
+                de = BAT_HIST[0][1] - BAT_HIST[-1][1]
+                rate_e = de if st == "Discharging" else -de
+                if dt > 0 and rate_e > 0:
+                    pw = rate_e / dt * 3600
+                    bat["power_source"] = "energy"
+        if pw is None:
+            pw = abs(i) / 1e6 * v / 1e6 if i else None
+        if pw is not None:
+            prev = _prev.get("bat_w")
+            smooth = pw if prev is None else prev * 0.75 + pw * 0.25
+            _prev["bat_w"] = smooth
+            bat["smooth_w"] = round(smooth, 2)
+            if st == "Discharging" and smooth > 0.5:
+                bat["runtime_h"] = round(e_now / smooth, 2)
+            elif st == "Charging" and e_full and smooth > 0.5:
+                bat["to_full_h"] = round(max(0.0, (e_full - e_now)) / smooth, 2)
+    cfd, cff = num(f"{BAT}/charge_full_design"), num(f"{BAT}/charge_full")
+    bat["health"] = round(100 * cff / cfd, 0) if cfd and cff else None
+    if i and v:
+        w = abs(i) / 1e6 * v / 1e6
+        if st == "Discharging":
+            bat.update(w=round(w, 2), measured=True)
+        else:
+            bat["charge_w"] = round(w, 2)
+
+    kt = hwmon("k10temp")
+    temps = {}
+    if kt:
+        def _t(f):
+            v = num(f"{kt}/{f}")
+            return round(v / 1000, 1) if v is not None else None
+        temps = {"tctl": _t("temp1_input"), "tccd1": _t("temp3_input"),
+                 "tccd2": _t("temp4_input")}
+
+    mode = ec_read(0x0751)
+    hi, lo = ec_read(0x0464), ec_read(0x0465)
+    ghi, glo = ec_read(0x046C), ec_read(0x046B)      # GPU 是小端
+    fan = {"level": ec_read(0x075B), "level_gpu": ec_read(0x075C),
+           "rpm": (hi << 8 | lo) if None not in (hi, lo) else None,
+           "rpm_gpu": (ghi << 8 | glo) if None not in (ghi, glo) else None}
+
+    try:
+        with open("/run/jlpower/state.json") as f:
+            pf = json.load(f).get("profile", "?")
+    except OSError:
+        pf = "?"
+
+    # 存储 / 内存 / 网络 / 其它
+    nvme = []
+    for d in sorted(glob.glob("/sys/class/nvme/nvme*")):
+        t = None
+        for h in glob.glob(f"{d}/hwmon*/temp1_input"):
+            _nt = num(h)
+            if _nt is not None:
+                t = round(_nt / 1000, 1)
+        nvme.append({"name": rd(f"{d}/model") or os.path.basename(d),
+                     "temp": t, "state": rd(f"{d}/device/power_state")})
+
+    mem = {}
+    mi = {}
+    for line in rd("/proc/meminfo").splitlines():
+        k, _, v = line.partition(":")
+        mi[k] = v.strip()
+    try:
+        tot_kb = float(mi.get("MemTotal", "0 kB").split()[0])
+        avail_kb = float(mi.get("MemAvailable", "0 kB").split()[0])
+        mem = {"total_gb": round(tot_kb / 1048576, 1),
+               "used_gb": round((tot_kb - avail_kb) / 1048576, 1),
+               "pct": round(100 * (tot_kb - avail_kb) / tot_kb, 0) if tot_kb else None}
+    except (ValueError, IndexError):
+        pass
+    spd = hwmon("spd5118")
+    if spd:
+        _t = num(f"{spd}/temp1_input")
+        mem["spd_temp"] = round(_t / 1000, 1) if _t and _t > 1000 else None
+    else:
+        mem["spd_temp"] = None
+
+    wifi_temp = None
+    wl = hwmon("mt7921_phy0")
+    if wl:
+        _wt = num(f"{wl}/temp1_input")
+        wifi_temp = round(_wt / 1000, 1) if _wt is not None else None
+    sig = None
+    for line in rd("/proc/net/wireless").splitlines():
+        if line.strip().startswith("wlp"):
+            parts = line.replace(".", " ").split()
+            try:
+                sig = float(parts[3])
+            except (IndexError, ValueError):
+                pass
+
+    backlight = {}
+    for b in glob.glob("/sys/class/backlight/*"):
+        backlight = {"name": os.path.basename(b), "cur": num(f"{b}/brightness"),
+                     "max": num(f"{b}/max_brightness")}
+
+    # 速率类：用上次采样求差
+    io = {"rd": None, "wr": None}
+    try:
+        r = w = 0
+        for line in rd("/proc/diskstats").splitlines():
+            f = line.split()
+            if re.fullmatch(r"nvme\d+n\d+", f[2]):
+                r += int(f[5])
+                w += int(f[9])
+        now2 = time.time()
+        prev = _prev.get("io")
+        if prev:
+            dt = now2 - prev[2]
+            if dt > 0:
+                io = {"rd": round((r - prev[0]) * 512 / dt / 1e6, 2),
+                      "wr": round((w - prev[1]) * 512 / dt / 1e6, 2)}
+        _prev["io"] = (r, w, now2)
+    except (ValueError, IndexError):
+        pass
+
+    net = {"rx": None, "tx": None}
+    try:
+        rx = tx = 0
+        for line in rd("/proc/net/dev").splitlines()[2:]:
+            name, _, rest = line.partition(":")
+            if name.strip().startswith(("wlp", "enp", "eth")):
+                f = rest.split()
+                rx += int(f[0])
+                tx += int(f[8])
+        now3 = time.time()
+        prev = _prev.get("net")
+        if prev:
+            dt = now3 - prev[2]
+            if dt > 0:
+                net = {"rx": round((rx - prev[0]) / dt / 1e6, 2),
+                       "tx": round((tx - prev[1]) / dt / 1e6, 2)}
+        _prev["net"] = (rx, tx, now3)
+    except (ValueError, IndexError):
+        pass
+
+    total = bat["w"] if bat["measured"] else (
+        round((cpu_w or 0) + (dg.get("power") or 0) + (igpu or 0) + _platform_overhead(), 2)
+        if cpu_w is not None else None)
+
+    return {"cpu": {"pkg": cpu_w, "core": core_w,
+                    "soc": round(cpu_w - core_w, 2) if cpu_w is not None and core_w is not None else None,
+                    "mhz": (num("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") or 0) / 1000,
+                    "epp": rd("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
+                    "boost": rd("/sys/devices/system/cpu/cpufreq/boost")},
+            "dgpu": dg, "igpu": igpu, "igpu_busy": igpu_busy, "igpu_sclk": igpu_sclk,
+            "bat": bat, "temps": temps, "fan": fan,
+            "ec": {"label": EC_MODE.get(mode, "?") if mode is not None else "?"},
+            "nvme": nvme, "mem": mem, "io": io, "net": net,
+            "wifi": {"temp": wifi_temp, "signal": sig},
+            "backlight": backlight,
+            "profile": pf, "mux": drm_owner(), "total": total,
+            "src": "battery" if bat["measured"] else "estimate"}
+
+
+def sampler(interval: float) -> None:
+    global LAST_ERR
+    while not STOP:
+        try:
+            s = collect()
+            with LOCK:
+                LAST_ERR = ""
+                SNAP.clear()
+                SNAP.update(s)
+                HIST["cpu"].append(s["cpu"]["pkg"])
+                HIST["dgpu"].append(s["dgpu"].get("power"))
+                HIST["total"].append(s["total"])
+        except Exception as exc:  # noqa: BLE001
+            with LOCK:
+                LAST_ERR = f"{type(exc).__name__}: {exc}"
+        time.sleep(interval)
+
+
+def _dw(text: str) -> int:
+    """终端显示宽度：中文/全角算 2 列。"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _dw(text))
+
+
+def spark(seq) -> str:
+    """把一列数值画成 ▁▂▃▄▅▆▇█ 曲线。
+
+    数值几乎不变时画中间高度（▄），否则一排满格会让人误以为满载。
+    """
+    vals = [v for v in seq if v is not None]
+    if not vals:
+        return ""
+    mx, mn = max(vals), min(vals)
+    if mx - mn < max(1.0, mx * 0.05):
+        return "".join("▄" if v is not None else " " for v in seq)
+    span = mx - mn
+    return "".join(
+        " " if v is None else BLOCKS[min(7, max(0, int((v - mn) / span * 7)))]
+        for v in seq)
+
+
+def f(v, d=1, s="") -> str:
+    return "—" if v is None else f"{v:.{d}f}{s}"
+
+
+# --------------------------------------------------------------- 渲染 ----
+C_TITLE, C_LABEL, C_VALUE, C_GOOD, C_WARN, C_BAD, C_BAR, C_DIM = range(1, 9)
+
+
+def _init_colors() -> None:
+    if not curses.has_colors():
+        return
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(C_TITLE, curses.COLOR_CYAN, -1)
+        curses.init_pair(C_LABEL, curses.COLOR_BLUE, -1)
+        curses.init_pair(C_VALUE, curses.COLOR_WHITE, -1)
+        curses.init_pair(C_GOOD, curses.COLOR_GREEN, -1)
+        curses.init_pair(C_WARN, curses.COLOR_YELLOW, -1)
+        curses.init_pair(C_BAD, curses.COLOR_RED, -1)
+        curses.init_pair(C_BAR, curses.COLOR_CYAN, -1)
+        curses.init_pair(C_DIM, curses.COLOR_BLACK, -1)
+    except curses.error:
+        pass
+
+
+def _attr(pair: int, bold: bool = False) -> int:
+    try:
+        a = curses.color_pair(pair)
+    except curses.error:      # --preview 时没有 initscr
+        a = 0
+    return a | curses.A_BOLD if bold else a
+
+
+def _bar(pct: float | None, width: int = 10) -> str:
+    if pct is None:
+        return "░" * width
+    pct = max(0.0, min(100.0, pct))
+    n = int(round(pct / 100 * width))
+    return "█" * n + "░" * (width - n)
+
+
+def _pct_color(pct: float | None, warn: float, bad: float) -> int:
+    if pct is None:
+        return C_VALUE
+    if pct >= bad:
+        return C_BAD
+    if pct >= warn:
+        return C_WARN
+    return C_GOOD
+
+
+def _box(scr, y: int, x: int, height: int, width: int, title: str = "", h: int | None = None) -> None:
+    if h is None:
+        h = scr.getmaxyx()[0]
+    if y + height > h - 1 or width < 4:
+        return
+    try:
+        scr.attron(_attr(C_DIM))
+        top = "╭" + "─" * (width - 2) + "╮"
+        scr.addnstr(y, x, top, width)
+        if title:
+            scr.addnstr(y, x + 2, f" {title} ", width - 4, _attr(C_TITLE, True))
+        for i in range(1, height - 1):
+            scr.addnstr(y + i, x, "│", 1)
+            scr.addnstr(y + i, x + width - 1, "│", 1)
+        scr.addnstr(y + height - 1, x, "╰" + "─" * (width - 2) + "╯", width)
+        scr.attroff(_attr(C_DIM))
+    except curses.error:
+        pass
+
+
+def _put(scr, y: int, x: int, text: str, width: int, attr: int = 0) -> None:
+    """写一行文字，自动裁剪到「屏幕右边框以内」，避免压到 ╮ ╯。"""
+    try:
+        _h, _w = scr.getmaxyx()
+        avail = max(0, min(width, _w - 2 - x))
+        scr.addnstr(y, x, text, avail, attr)
+    except curses.error:
+        pass
+
+
+PROFILES = ["game", "ai", "office", "present", "silent", "battery"]
+PROFILE_LABEL = {"game": "游戏", "ai": "AI", "office": "办公",
+                 "present": "演示", "silent": "静音", "battery": "续航"}
+
+
+def _row(scr, y: int, x: int, w: int, *parts) -> None:
+    """按 (相对x, 文本, 颜色) 写一行。"""
+    for dx, text, color in parts:
+        _put(scr, y, x + dx, text, w - dx, _attr(color))
+
+
+def _sec_cpu(scr, y, x, w, s, hist) -> int:
+    c = s["cpu"]
+    _box(scr, y, x, 4, w, "CPU")
+    pct = (c["pkg"] or 0) / 95 * 100
+    _row(scr, y + 1, x, w,
+         (2, f"{f(c['pkg'],1,' W'):>8}", C_VALUE),
+         (12, _bar(pct, 12), _pct_color(pct, 60, 85)),
+         (27, f"{int(c['mhz']):>5}MHz {c['epp'] or '—'} boost{'开' if c['boost']=='1' else '关'}", C_LABEL))
+    h_cpu = hist["cpu"]
+    vals = [v for v in h_cpu if v is not None]
+    span = f"  ▲{max(vals):.0f} ▼{min(vals):.0f}" if len(vals) > 1 else ""
+    _row(scr, y + 2, x, w,
+         (2, spark(h_cpu), C_BAR),
+         (max(30, w - 44), f"核心 {f(c['core'],2,' W')}  SoC {f(c['soc'],2,' W')}{span}", C_LABEL))
+    return 4
+
+
+def _sec_gpu(scr, y, x, w, s, hist) -> int:
+    dg = s["dgpu"]
+    _box(scr, y, x, 4, w, "独显")
+    pct = (dg.get("power") or 0) / 140 * 100
+    _row(scr, y + 1, x, w,
+         (2, f"{f(dg.get('power'),1,' W'):>8}", C_VALUE),
+         (12, _bar(pct, 12), _pct_color(pct, 40, 70)),
+         (27, f"{int(dg.get('clock') or 0):>4}/{int(dg.get('mem') or 0):<5}MHz "
+              f"{f(dg.get('util'),0,'%'):>4}  TGP {f(dg.get('limit_w'),0)}/{f(dg.get('max_limit_w'),0)}",
+          C_LABEL))
+    h_gpu = hist["dgpu"]
+    vals = [v for v in h_gpu if v is not None]
+    span = f"  ▲{max(vals):.0f} ▼{min(vals):.0f}" if len(vals) > 1 else ""
+    _row(scr, y + 2, x, w,
+         (2, spark(h_gpu), C_WARN),
+         (max(30, w - 44), f"{f(dg.get('temp'),1,'℃')}  "
+                           f"VRAM {int(dg.get('vram_used') or 0)}/{int(dg.get('vram_total') or 0)}MB{span}",
+          C_LABEL))
+    return 4
+
+
+def _sec_total(scr, y, x, w, s, hist) -> int:
+    _box(scr, y, x, 3, w, "整机")
+    src = "电池实测" if s["src"] == "battery" else "分量估算"
+    h_tot = hist["total"]
+    _row(scr, y + 1, x, w,
+         (2, f"{f(s['total'],1,' W'):>8}", C_VALUE),
+         (12, src, C_DIM),
+         (max(24, w - 22),
+          (f"{len(h_tot)} 点" if len(h_tot) > 1 else ""), C_DIM))
+    return 3
+
+
+def _sec_thermal(scr, y, x, w, s) -> int:
+    t, fan = s["temps"], s["fan"]
+    _box(scr, y, x, 3, w, "温度 / 风扇")
+    tl = t.get("tctl") or 0
+    parts = [(2, f"Tctl {f(t.get('tctl'),1,'℃'):>7}", _pct_color(tl / 95 * 100, 70, 88)),
+             (20, _bar(tl / 95 * 100, 8), _pct_color(tl / 95 * 100, 70, 88))]
+    if w >= 70:
+        parts.append((30, f"Tccd1 {f(t.get('tccd1'),1,'℃')}", C_LABEL))
+    parts.append((max(46, w - 26), f"风扇 {fan.get('rpm') or '—'}/{fan.get('rpm_gpu') or '—'}", C_LABEL))
+    _row(scr, y + 1, x, w, *parts)
+    return 3
+
+
+def _sec_total_thermal(scr, y, x, w, s) -> int:
+    """紧凑模式：整机功耗 + 温度 + 风扇合成一块（小终端用）。"""
+    t, fan = s["temps"], s["fan"]
+    _box(scr, y, x, 3, w, "整机 / 温度")
+    tl = t.get("tctl") or 0
+    col = _pct_color(tl / 95 * 100, 70, 88)
+    _row(scr, y + 1, x, w,
+         (2, f"{f(s['total'],1,' W'):>8}", C_VALUE),
+         (12, f"Tctl {f(t.get('tctl'),1,'℃')}", col),
+         (max(30, w - 34), f"风扇 {fan.get('rpm') or '—'}/{fan.get('rpm_gpu') or '—'}", C_LABEL))
+    return 3
+
+
+def _sec_battery(scr, y, x, w, s) -> int:
+    b = s["bat"]
+    _box(scr, y, x, 3, w, "电池")
+    cap = b.get("cap") or 0
+    if b.get("runtime_h"):
+        rt = f"续航 {b['runtime_h']:.1f}h"
+    elif b.get("to_full_h"):
+        rt = f"充满 {b['to_full_h']:.1f}h"
+    elif b.get("status") == "Full":
+        rt = "已充满"
+    else:
+        rt = "—"
+    col = _pct_color(100 - cap, 50, 80)
+    right = f"{f(b.get('volt'),2,'V')} {f(b.get('amp'),2,'A')}"
+    if w >= 66:
+        right += f"  循环{int(b.get('cycles') or 0)} 健康{f(b.get('health'),0,'%')}"
+    _row(scr, y + 1, x, w,
+         (2, f"{int(cap):>3}%", col),
+         (7, _bar(cap, 10), col),
+         (19, f"{rt}  {f(b.get('energy_wh'),1)}Wh", C_VALUE),
+         (max(40, w - 32), right, C_LABEL))
+    return 3
+
+
+def _sec_io(scr, y, x, w, s) -> int:
+    mem, io, net = s.get("mem", {}), s.get("io", {}), s.get("net", {})
+    _box(scr, y, x, 4, w, "系统")
+    parts = [f"{n['name'][:10]} {f(n['temp'],0,'℃')}" for n in s.get("nvme", [])[:2]]
+    _row(scr, y + 1, x, w,
+         (2, "存储 " + "  ".join(parts), C_VALUE),
+         (max(34, w - 24), f"读 {f(io.get('rd'),0)} 写 {f(io.get('wr'),0)} MB/s", C_LABEL))
+    _row(scr, y + 2, x, w,
+         (2, f"内存 {f(mem.get('used_gb'),1)}/{f(mem.get('total_gb'),1)}GB "
+             f"({f(mem.get('pct'),0)}%) SPD {f(mem.get('spd_temp'),0,'℃')}", C_VALUE),
+         (max(34, w - 24), f"网络 ↓{f(net.get('rx'),2)} ↑{f(net.get('tx'),2)}", C_LABEL))
+    return 4
+
+
+def draw(scr) -> None:
+    scr.erase()
+    h, w = scr.getmaxyx()
+    with LOCK:
+        s = dict(SNAP)
+        hist = {k: list(v) for k, v in HIST.items()}
+        err = LAST_ERR
+    if not s:
+        msg = f"采样失败：{err}" if err else "采集中…"
+        _put(scr, 0, 1, msg, w - 2, _attr(C_BAD if err else C_DIM, True))
+        scr.refresh()
+        return
+
+    ec = s["ec"]
+    mux = {"direct": "独显直连", "hybrid": "混合"}.get(s["mux"], "?")
+    try:
+        with open("/proc/loadavg") as fh:
+            load = fh.read().split()[0]
+    except OSError:
+        load = "?"
+    import time as _time
+    clock = _time.strftime("%H:%M:%S")
+
+    # 标题栏
+    _put(scr, 0, 0, " " * (w - 1), w - 1, _attr(C_TITLE))
+    _put(scr, 0, 1, f" jlpower  ·  {s['profile']}  ·  EC {ec['label']}  ·  {mux}"
+                    f"  ·  负载 {load}  ·  {clock} ", w - 2, _attr(C_TITLE, True))
+
+    y = 2
+    if w >= 108:
+        cw = (w - 1) // 2
+        y1 = y + _sec_cpu(scr, y, 0, cw, s, hist)
+        y1 = y1 + _sec_gpu(scr, y1, 0, cw, s, hist)
+        y1 = y1 + _sec_thermal(scr, y1, 0, cw, s)
+        x2 = cw + 1
+        w2 = w - x2
+        y2 = y + _sec_total(scr, y, x2, w2, s, hist)
+        y2 = y2 + _sec_battery(scr, y2, x2, w2, s)
+        if y2 + 4 <= h - 1:
+            y2 = y2 + _sec_io(scr, y2, x2, w2, s)
+        y = max(y1, y2)
+    else:
+        compact = h < 24
+        y = y + _sec_cpu(scr, y, 0, w, s, hist)
+        y = y + _sec_gpu(scr, y, 0, w, s, hist)
+        if compact:
+            y = y + _sec_total_thermal(scr, y, 0, w, s)
+        else:
+            y = y + _sec_total(scr, y, 0, w, s, hist)
+            y = y + _sec_thermal(scr, y, 0, w, s)
+        y = y + _sec_battery(scr, y, 0, w, s)
+        if y + 4 <= h - 1:
+            y = y + _sec_io(scr, y, 0, w, s)
+
+    _put(scr, h - 1, 1, " q 退出   r 重置   p 暂停   1-6 切档   h 帮助", w - 2, _attr(C_DIM))
+    scr.refresh()
+
+
+def draw_help(scr) -> None:
+    """帮助覆盖层。"""
+    h, w = scr.getmaxyx()
+    lines = [
+        ("快捷键", C_TITLE),
+        ("", 0),
+        ("  q        退出面板", C_VALUE),
+        ("  r        清空功耗曲线", C_VALUE),
+        ("  p        暂停/恢复采样", C_VALUE),
+        ("  h / ?    显示本帮助", C_VALUE),
+        ("", 0),
+        ("  1..6     直接切换档位", C_TITLE),
+    ]
+    for i, name in enumerate(PROFILES, 1):
+        lines.append((f"     {i}    {_pad(name, 8)}  {PROFILE_LABEL.get(name, '')}", C_LABEL))
+    lines.append(("", 0))
+    lines.append(("  数据来源：RAPL / nvidia-smi / amdgpu / nvme / EC(ACPI)", C_DIM))
+    bw = max(_dw(t) for t, _ in lines) + 4
+    bh = len(lines) + 2
+    y0 = max(0, (h - bh) // 2)
+    x0 = max(0, (w - bw) // 2)
+    scr.erase()
+    _box(scr, y0, x0, bh, bw, "jlpower-top 帮助")
+    for i, (text, color) in enumerate(lines):
+        _put(scr, y0 + 1 + i, x0 + 2, _pad(text, bw - 4), bw - 4, _attr(color))
+    scr.refresh()
+
+
+class _PreviewScreen:
+    """把绘制结果渲染到内存缓冲区，用于 --preview 出的纯文本预览。"""
+
+    ANSI = {1: "\033[36;1m", 2: "\033[34m", 3: "\033[37m", 4: "\033[32m",
+            5: "\033[33m", 6: "\033[31m", 7: "\033[36m", 8: "\033[2m"}
+
+    def __init__(self, h: int, w: int, color: bool = True):
+        self.h, self.w, self.color = h, w, color
+        self.buf = [[" "] * w for _ in range(h)]
+        self.attrb = [[0] * w for _ in range(h)]
+        self.attr = 0
+
+    def getmaxyx(self):
+        return self.h, self.w
+
+    def erase(self):
+        self.buf = [[" "] * self.w for _ in range(self.h)]
+        self.attrb = [[0] * self.w for _ in range(self.h)]
+
+    def attron(self, a): self.attr = a
+    def attroff(self, a): self.attr = 0
+    def refresh(self): pass
+
+    def addnstr(self, y, x, text, n, attr=0):
+        """按「显示列」写入：中文占 2 列，第二列放占位符，渲染时跳过。"""
+        import unicodedata
+        if y < 0 or y >= self.h:
+            return
+        col = x
+        for ch in text:
+            wid = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            if col + wid > min(self.w, x + n):
+                break
+            if 0 <= col < self.w:
+                self.buf[y][col] = ch
+                self.attrb[y][col] = attr
+            if wid == 2 and col + 1 < self.w:
+                self.buf[y][col + 1] = "\0"
+                self.attrb[y][col + 1] = attr
+            col += wid
+
+    def render(self) -> str:
+        out = []
+        for y, row in enumerate(self.buf):
+            # 去掉行尾空白与占位符，但保留中间的（否则颜色渲染会截断）
+            end = len(row)
+            while end > 0 and row[end - 1] in (" ", "\0"):
+                end -= 1
+            if not self.color:
+                out.append("".join(c for c in row[:end] if c != "\0"))
+                continue
+            line, cur, stop = [], 0, end
+            for x in range(stop):
+                pair = self.attrb[y][x]
+                # 从 attr 里还原 color pair（curses 的低 8 位）
+                code = self.ANSI.get(pair & 0xFF, "") if pair else ""
+                if code != cur:
+                    line.append("\033[0m" + code if code else "\033[0m")
+                    cur = code
+                if row[x] != "\0":
+                    line.append(row[x])
+            line.append("\033[0m")
+            out.append("".join(line))
+        return "\n".join(out)
+
+
+def preview(rows: int, cols: int) -> int:
+    collect()
+    time.sleep(1.1)
+    st = collect()
+    with LOCK:
+        SNAP.clear()
+        SNAP.update(st)
+        HIST["cpu"].append(st["cpu"]["pkg"])
+        HIST["dgpu"].append(st["dgpu"].get("power"))
+        HIST["total"].append(st["total"])
+    scr = _PreviewScreen(rows, cols, color=True)
+    draw(scr)
+    print(scr.render())
+    return 0
+
+
+def main() -> int:
+    global STOP
+    ap = argparse.ArgumentParser(prog="jlpower-top")
+    ap.add_argument("-i", "--interval", type=float, default=1.0)
+    ap.add_argument("--once", action="store_true", help="打印一次快照后退出（无 curses）")
+    ap.add_argument("--preview", action="store_true", help="渲染一帧纯文本预览后退出")
+    ap.add_argument("--rows", type=int, default=22)
+    ap.add_argument("--cols", type=int, default=100)
+    args = ap.parse_args()
+    if os.geteuid() != 0:
+        print("提示：非 root，CPU 封装功耗与 EC 数据不可用", file=sys.stderr)
+
+    if args.preview:
+        return preview(args.rows, args.cols)
+
+    if args.once:
+        collect()                       # 第一次只建立基线
+        time.sleep(1.1)
+        s = collect()
+        c, dg, t, b, fan = s["cpu"], s["dgpu"], s["temps"], s["bat"], s["fan"]
+        print(f"档位      {s['profile']}   EC {s['ec']['label']}   "
+              f"显卡 {'独显直连' if s['mux']=='direct' else '混合'}")
+        print(f"CPU 封装  {f(c['pkg'],1,' W')}   核心 {f(c['core'],2,' W')}   "
+              f"SoC {f(c['soc'],2,' W')}")
+        print(f"          {int(c['mhz'])} MHz   EPP {c['epp']}   boost "
+              f"{'开' if c['boost']=='1' else '关'}")
+        print(f"独显      {f(dg.get('power'),1,' W')}   上限 {f(dg.get('limit_w'),0)}/{f(dg.get('max_limit_w'),0)} W   "
+              f"占用 {f(dg.get('util'),0,'%')}   "
+              f"{int(dg.get('clock') or 0)}/{int(dg.get('mem') or 0)} MHz   {f(dg.get('temp'),1,'℃')}")
+        print(f"核显      {f(s['igpu'],3,' W')}")
+        print(f"整机      {f(s['total'],1,' W')}  "
+              f"（{'电池实测' if s['src']=='battery' else '分量估算'}）")
+        print(f"温度      Tctl {f(t.get('tctl'),1)}  Tccd1 {f(t.get('tccd1'),1)}  "
+              f"Tccd2 {f(t.get('tccd2'),1)} ℃")
+        print(f"风扇      {int(fan['rpm']) if fan.get('rpm') else '—'} RPM   "
+              f"挡位 {fan.get('level') if fan.get('level') is not None else '—'}")
+        ch = f" · 充电 {f(b.get('charge_w'),1,'W')}" if b.get('charge_w') else ""
+        rt = (f"{b['runtime_h']:.1f} h（剩余）" if b.get("runtime_h")
+              else f"{b['to_full_h']:.1f} h（充满）" if b.get("to_full_h")
+              else "已充满" if b.get('status') == 'Full' else "—")
+        print(f"电池      {b.get('status')} {int(b.get('cap') or 0)}%  "
+              f"续航 {rt}  {f(b.get('energy_wh'),1)} Wh / {f(b.get('smooth_w'),1)} W")
+        print(f"          "
+              f"{f(b.get('volt'),2,'V')} {f(b.get('amp'),2,'A')}  "
+              f"循环 {int(b.get('cycles') or 0)}  健康 {f(b.get('health'),0,'%')}{ch}")
+        for n in s.get("nvme", [])[:2]:
+            print(f"NVMe      {n['name'][:20]:<20} {f(n['temp'],1,'℃'):<8} {n['state']}")
+        io, mem = s.get("io", {}), s.get("mem", {})
+        print(f"磁盘 IO   读 {f(io.get('rd'),2)} / 写 {f(io.get('wr'),2)} MB/s")
+        print(f"内存      {f(mem.get('used_gb'),1)} / {f(mem.get('total_gb'),1)} GB "
+              f"({f(mem.get('pct'),0)}%)   SPD {f(mem.get('spd_temp'),1,'℃')}")
+        net = s.get("net", {})
+        wifi = s.get("wifi", {})
+        print(f"网络      收 {f(net.get('rx'),2)} / 发 {f(net.get('tx'),2)} MB/s   "
+              f"WiFi {f(wifi.get('signal'),0,'dBm')} {f(wifi.get('temp'),1,'℃')}")
+        bl = s.get("backlight") or {}
+        print(f"显示      背光 {int(bl.get('cur') or 0)}/{int(bl.get('max') or 0)}   "
+              f"VRAM {int(dg.get('vram_used') or 0)}/{int(dg.get('vram_total') or 0)} MB   "
+              f"PCIe {int(dg.get('pcie_gen') or 0)}.0 x{int(dg.get('pcie_width') or 0)}")
+        return 0
+    threading.Thread(target=sampler, args=(args.interval,), daemon=True).start()
+
+    def loop(scr):
+        global STOP
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        _init_colors()
+        scr.nodelay(True)
+        paused = False
+        while True:
+            if not paused:
+                draw(scr)
+            ch = scr.getch()
+            if ch in (ord("q"), ord("Q"), 27):
+                break
+            if ch in (ord("r"), ord("R")):
+                with LOCK:
+                    for q in HIST.values():
+                        q.clear()
+            elif ch in (ord("p"), ord("P")):
+                paused = not paused
+            elif ch in (ord("h"), ord("?")):
+                draw_help(scr)
+                scr.nodelay(False)
+                scr.getch()
+                scr.nodelay(True)
+            elif ord("1") <= ch <= ord("6"):
+                name = PROFILES[ch - ord("1")]
+                threading.Thread(
+                    target=lambda n=name: subprocess.run(
+                        ["jlpower", n], capture_output=True, timeout=20, check=False
+                    ),
+                    daemon=True,
+                ).start()
+            time.sleep(args.interval)
+
+    try:
+        curses.wrapper(loop)
+    finally:
+        STOP = True
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

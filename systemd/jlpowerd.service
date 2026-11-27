@@ -1,0 +1,31 @@
+[Unit]
+Description=jlpower 场景化功耗控制守护进程（MECHREVO 蛟龙16 Pro）
+Documentation=file:///usr/share/doc/jlpower/README.md
+After=dbus.socket systemd-modules-load.service local-fs.target
+Conflicts=tlp.service
+# 启动失败时不要无限重启刷日志
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/jlpowerd
+Restart=on-failure
+RestartSec=3
+
+# 由 systemd 创建并授予写权限，避免 ReadWritePaths 指向不存在的路径
+RuntimeDirectory=jlpower
+RuntimeDirectoryMode=0755
+StateDirectory=jlpower
+StateDirectoryMode=0755
+LogsDirectory=jlpower
+LogsDirectoryMode=0755
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# 只额外放开 sysfs 与 acpi_call 入口
+ReadWritePaths=/sys /proc/acpi /proc/sys/vm
+
+[Install]
+WantedBy=multi-user.target

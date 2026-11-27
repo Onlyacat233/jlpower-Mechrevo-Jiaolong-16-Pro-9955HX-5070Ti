@@ -1,0 +1,582 @@
+"""离线单元测试：不触碰真实 EC / EFI / sysfs。"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+os.environ.setdefault("JLPOWER_ETC", str(ROOT / "etc"))
+
+from jlpower.backends import ECBackend, MuxBackend  # noqa: E402
+from jlpower.core import Config, Step, load_config, parse_hex_response  # noqa: E402
+from jlpower.daemon import Daemon  # noqa: E402
+from jlpower.engine import Engine  # noqa: E402
+
+
+class TestCore(unittest.TestCase):
+    def test_parse_hex_response(self) -> None:
+        self.assertEqual(parse_hex_response("0xa0\x00"), 0xA0)
+        self.assertEqual(parse_hex_response("0x0\x00"), 0)
+        self.assertEqual(parse_hex_response("42"), 42)
+        self.assertIsNone(parse_hex_response("  \x00 "))
+        with self.assertRaises(RuntimeError):
+            parse_hex_response("Error: AE_NOT_FOUND\x00")
+
+    def test_load_config_and_profiles(self) -> None:
+        cfg = load_config(ROOT / "etc")
+        for name in ("game", "ai", "office", "battery", "silent", "present"):
+            prof = cfg.profile(name)
+            self.assertEqual(prof["name"], name)
+        with self.assertRaises(KeyError):
+            cfg.profile("nonexistent")
+
+
+class TestBackends(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._env = patch.dict(os.environ, {
+            "JLPOWER_RUN": str(Path(self._tmp.name) / "run"),
+            "JLPOWER_STATE": str(Path(self._tmp.name) / "state"),
+        })
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self.addCleanup(self._tmp.cleanup)
+        self.cfg = load_config(ROOT / "etc")
+
+    def test_ec_set_perf_mode_none_value(self) -> None:
+        ec = ECBackend(self.cfg)
+        with patch.object(ec, "current_mode", return_value={"value": None, "label": "读失败"}):
+            st = ec.set_perf_mode("office")
+        self.assertTrue(st.ok)
+        self.assertTrue(st.skipped)
+        self.assertIn("N/A", st.detail)
+
+    def test_mux_unverified_returns_unknown(self) -> None:
+        mux = MuxBackend(self.cfg)
+        mux.verified = False
+        with patch.object(mux, "snapshots", return_value={}), \
+             patch.object(mux, "read_raw", return_value=b"\x00" * 184):
+            self.assertEqual(mux.current(), "unknown")
+
+    def test_mux_restore_length_mismatch(self) -> None:
+        bdir = Path(os.environ["JLPOWER_STATE"]) / "mux-backups"
+        bdir.mkdir(parents=True)
+        (bdir / "latest.bin").write_bytes(b"\x01" * 10)
+        mux = MuxBackend(self.cfg)
+        mux.path = "/dev/null"
+        with patch.object(MuxBackend, "available", new=True), \
+             patch.object(mux, "read_raw", return_value=b"\x00" * 184):
+            st = mux.restore_latest()
+        self.assertFalse(st.ok)
+        self.assertIn("不符", st.detail)
+
+
+class TestEngineAndDaemon(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._env = patch.dict(os.environ, {
+            "JLPOWER_RUN": str(Path(self._tmp.name) / "run"),
+            "JLPOWER_STATE": str(Path(self._tmp.name) / "state"),
+        })
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self.addCleanup(self._tmp.cleanup)
+        self.cfg = load_config(ROOT / "etc")
+
+    def test_dry_run_all_profiles(self) -> None:
+        eng = Engine(self.cfg)
+        for name in self.cfg.profile_names:
+            res = eng.apply(name, dry_run=True)
+            self.assertTrue(res["ok"], f"{name} dry-run failed")
+            self.assertTrue(res["dry_run"])
+
+    def test_mux_consistent_no_attribute_error(self) -> None:
+        eng = Engine(self.cfg)
+        self.assertIsInstance(eng._mux_consistent(), bool)
+
+    def test_ppt_reset_note_when_no_default(self) -> None:
+        eng = Engine(self.cfg)
+        with patch.object(eng.cpu, "apply_ppt", return_value=Step("CPU.ppt", True, "ok")), \
+             patch.object(eng.ec, "set_quiet_boost", return_value=Step("EC.quiet", True, "ok")), \
+             patch.object(eng.cpu, "set_epp", return_value=Step("CPU.epp", True, "ok")), \
+             patch.object(eng.cpu, "set_boost", return_value=Step("CPU.boost", True, "ok")), \
+             patch.object(eng.cpu, "set_max_mhz", return_value=Step("CPU.max", True, "ok")), \
+             patch.object(eng.cpu, "apply_co", return_value=Step("CPU.co", True, "ok")), \
+             patch.object(eng.gpu, "set_powerd", return_value=Step("GPU.powerd", True, "ok")), \
+             patch.object(eng.gpu, "set_ctgp", return_value=Step("GPU.ctgp", True, "ok")), \
+             patch.object(eng, "_set_pcie_aspm", return_value=Step("PCIe.aspm", True, "ok")), \
+             patch.object(eng, "_set_vm_tuning", return_value=Step("VM.回写策略", True, "ok")), \
+             patch.object(eng, "_unlock_gpu", return_value=Step("GPU.unlock", True, "ok")):
+            eng.apply("ai")
+            self.assertTrue(eng.state.ppt_modified)
+            res = eng.apply("office")
+        ppt_steps = [s for s in res["steps"] if s["name"] == "CPU.ppt"]
+        self.assertEqual(len(ppt_steps), 1)
+        self.assertIn("重启恢复", ppt_steps[0]["detail"])
+
+    def test_mux_snapshot_rejects_unknown(self) -> None:
+        mux = MuxBackend(self.cfg)
+        with patch.object(MuxBackend, "available", new=True):
+            st = mux.snapshot("unknown")
+        self.assertFalse(st.ok)
+
+    def test_gpu_nvidia_smi_skips_d3hot(self) -> None:
+        from jlpower.backends import GpuBackend
+        with patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(GpuBackend, "power_state", return_value="D3hot"), \
+             patch("subprocess.run") as mock_run:
+            res = GpuBackend.nvidia_smi()
+        mock_run.assert_not_called()
+        self.assertTrue(res.get("suspended"))
+
+    def test_lock_gpu_checks_returncode(self) -> None:
+        eng = Engine(self.cfg)
+        bad_proc = subprocess.CompletedProcess(["nvidia-smi"], 1, "", "Insufficient Permissions")
+        with patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(Engine, "_nvsmi", return_value=bad_proc):
+            st = eng._lock_gpu(1200, 810)
+        self.assertFalse(st.ok)
+        self.assertIn("Insufficient Permissions", st.detail)
+
+    def test_daemon_ac_debounce_resets_on_stable(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        d._last_ac = True
+        with patch.object(d.engine.detect, "ac_online", return_value=False):
+            d._poll_ac()
+        self.assertEqual(d._ac_streak, 1)
+        with patch.object(d.engine.detect, "ac_online", return_value=True):
+            d._poll_ac()
+        self.assertEqual(d._ac_streak, 0)
+        self.assertIsNone(d._ac_candidate)
+
+    def test_daemon_thermal_clears_prev_on_manual_switch(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        d._thermal_prev_profile = "game"
+        d.engine.state.profile = "office"
+        with patch.object(d.engine.detect, "thermals", return_value={"cpu_Tctl": 50.0}):
+            d._poll_thermal()
+        self.assertIsNone(d._thermal_prev_profile)
+
+    def test_daemon_set_fan_no_profile_changed_signal(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        emitted = []
+        d.conn = type("C", (), {"emit_signal": lambda _self, *a: emitted.append(a)})()
+        with patch.object(d.engine.ec, "write_reg", return_value=Step("EC", True, "ok")), \
+             patch.object(d.engine.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")):
+            d.SetFan("quiet")
+        self.assertEqual(emitted, [])
+
+    def test_engine_restore_includes_refresh_hz(self) -> None:
+        eng = Engine(self.cfg)
+        with patch.object(eng.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")), \
+             patch.object(eng.ec, "set_perf_mode", return_value=Step("P", True, "ok")), \
+             patch.object(eng.cpu, "set_epp", return_value=Step("E", True, "ok")), \
+             patch.object(eng.cpu, "set_boost", return_value=Step("B", True, "ok")), \
+             patch.object(eng.cpu, "set_max_mhz", return_value=Step("M", True, "ok")), \
+             patch.object(eng.cpu, "apply_ppt", return_value=Step("T", True, "ok")), \
+             patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")), \
+             patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
+             patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
+             patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
+             patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
+             patch.object(eng, "_unlock_gpu", return_value=Step("U", True, "ok")):
+            res = eng.restore()
+        self.assertEqual(res.get("refresh_hz"), 240)
+        self.assertFalse(eng.state.auto)
+
+    def test_daemon_get_fan_uses_ec_fan_level(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        with patch.object(type(d.engine.ec), "available", new=True), \
+             patch.object(d.engine.ec, "fan_level", return_value={"cpu": 3100, "gpu": 3200}):
+            out = json.loads(d.GetFan())
+        self.assertEqual(out, {"cpu_rpm": 3100, "gpu_rpm": 3200})
+
+    def test_daemon_set_fan_checks_steps(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        with patch.object(d.engine.ec, "write_reg", return_value=Step("EC", False, "fail")), \
+             patch.object(d.engine.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")):
+            out = json.loads(d.SetFan("max"))
+        self.assertFalse(out["ok"])
+
+    def test_daemon_reapply_restore_and_auto(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        d.engine.state.auto = False
+        d.engine.state.profile = "restore"
+        with patch.object(d.engine, "restore", return_value={"profile": "restore", "ok": True}) as m_rest:
+            res = json.loads(d._dispatch("Reapply", ()))
+        m_rest.assert_called_once()
+        self.assertEqual(res["profile"], "restore")
+
+        d.engine.state.auto = True
+        with patch.object(d.engine, "apply_auto", return_value={"profile": "office", "ok": True}) as m_auto:
+            res2 = json.loads(d._dispatch("Reapply", ()))
+        m_auto.assert_called_once()
+        self.assertEqual(res2["profile"], "office")
+
+    def test_daemon_thermal_restore_and_exception_safety(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        d._thermal_prev_profile = "restore"
+        d._thermal_prev_auto = False
+        d._cool_streak = 30
+        d.engine.state.profile = "silent"
+        with patch.object(d.engine.detect, "thermals", return_value={"cpu_Tctl": 50.0}), \
+             patch.object(d.engine, "restore", return_value={"profile": "restore", "ok": True}) as m_rest:
+            ok = d._poll_thermal()
+        self.assertTrue(ok)
+        m_rest.assert_called_once()
+
+        with patch.object(d.engine.detect, "thermals", side_effect=RuntimeError("sensor gone")):
+            self.assertTrue(d._poll_thermal())
+
+    def test_engine_runtime_charging_and_status_flip(self) -> None:
+        eng = Engine(self.cfg)
+        with patch("time.time", return_value=1000.0):
+            eng._runtime({"energy_now_wh": 40.0, "energy_full_wh": 80.0, "power_w": 10.0, "status": "Discharging"})
+        with patch("time.time", return_value=1200.0):
+            rt_ch = eng._runtime({"energy_now_wh": 40.0, "energy_full_wh": 80.0, "power_w": 20.0, "status": "Charging"})
+        self.assertEqual(len(eng._bat_hist), 1)
+        self.assertEqual(rt_ch["mode"], "charge")
+        with patch("time.time", return_value=1400.0):
+            rt_ch2 = eng._runtime({"energy_now_wh": 42.0, "energy_full_wh": 80.0, "power_w": 5.0, "status": "Charging"})
+        self.assertEqual(rt_ch2["power_source"], "energy-delta")
+        self.assertEqual(rt_ch2["power_w"], 36.0)
+        self.assertGreater(rt_ch2["hours"], 0)
+
+    def test_gpu_ctgp_path_tuple_not_chars(self) -> None:
+        from jlpower.backends import GpuBackend
+        gpu = GpuBackend(self.cfg, ECBackend(self.cfg))
+        seen = []
+
+        def fake_glob(pat):
+            seen.append(pat)
+            return []
+
+        with patch("glob.glob", side_effect=fake_glob):
+            gpu.ctgp_path()
+        self.assertIn("/sys/bus/acpi/devices/UNIW0001:00/ctgp_offset", seen)
+
+
+class TestCLIScripts(unittest.TestCase):
+    @staticmethod
+    def _load_jlpower():
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("jlpower_cli", str(ROOT / "bin/jlpower"))
+        spec = importlib.util.spec_from_loader("jlpower_cli", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_kwin_reset_rejects_unknown_arg(self) -> None:
+        r = subprocess.run(["bash", str(ROOT / "bin/jlpower-kwin-reset"), "--unknown"],
+                           capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 2)
+
+    def test_jlpower_fmt_ec_mode(self) -> None:
+        mod = self._load_jlpower()
+        self.assertEqual(mod._fmt_ec_mode({"value": None, "label": "读失败"}), "读失败 (N/A)")
+        self.assertEqual(mod._fmt_ec_mode({"value": 0xA0, "label": "办公"}), "办公 (0xA0)")
+
+    def test_jlpower_ask_yes_no_eof(self) -> None:
+        mod = self._load_jlpower()
+        with patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}), \
+             patch("builtins.input", side_effect=EOFError):
+            self.assertFalse(mod.ask_yes_no("t", "q"))
+
+    def test_jlpower_selftest_mux_snapshots(self) -> None:
+        mod = self._load_jlpower()
+        base_st = {
+            "profile": "office",
+            "ec": {"available": True, "mode": {"value": 0xA0, "label": "办公"}, "perf_owner": "key"},
+            "mux": "direct",
+            "mux_verified": False,
+            "ryzenadj": {"installed": True},
+        }
+        cli = type("Cli", (), {})()
+        with patch("os.path.exists", return_value=True), patch("os.path.isdir", return_value=True):
+            cli.status = lambda: {**base_st, "mux_snapshots": ["direct"], "mux_diff_positions": []}
+            self.assertEqual(mod.cmd_selftest(cli), 1)
+            cli.status = lambda: {**base_st, "mux_snapshots": ["direct", "hybrid"], "mux_diff_positions": ["0x33", "0x66"]}
+            self.assertEqual(mod.cmd_selftest(cli), 0)
+
+
+class TestPlasmaEnvScripts(unittest.TestCase):
+    @staticmethod
+    def _make_fake_drm(base: Path, pci_id: str) -> Path:
+        sysfs = base / "drm"
+        conn = sysfs / "card1-eDP-1"
+        conn.mkdir(parents=True)
+        (conn / "status").write_text("connected\n", encoding="utf-8")
+        dev_target = base / "pci" / pci_id / "drm" / "card1"
+        dev_target.mkdir(parents=True)
+        (conn / "device").symlink_to(dev_target)
+        return sysfs
+
+    def test_safe_mode_sanitizes_igpu_and_skips_nvidia(self) -> None:
+        script = ROOT / "etc/plasma-env/00-jlpower-safe-mode.sh"
+        sample_cfg = [
+            {
+                "name": "outputs",
+                "data": [
+                    {
+                        "connectorName": "eDP-2",
+                        "abmLevel": 4,
+                        "highDynamicRange": True,
+                        "wideColorGamut": True,
+                        "vrrPolicy": "Always",
+                        "mode": {"cvt": {"clock": 1109760}},
+                        "scale": 1.75,
+                        "transform": "Rotated270",
+                    },
+                    {
+                        "connectorName": "DP-3",
+                        "highDynamicRange": True,
+                        "wideColorGamut": True,
+                        "mode": {"cvt": {"clock": 810560}},
+                    },
+                ],
+            }
+        ]
+
+        # 1. iGPU (hybrid mode): sanitizes eDP-2, preserves scale/transform & DP-3, writes .bak
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sysfs = self._make_fake_drm(tmp_path, "0000:06:00.0")
+            home = tmp_path / "home"
+            cfg_dir = home / ".config"
+            cfg_dir.mkdir(parents=True)
+            cfg_file = cfg_dir / "kwinoutputconfig.json"
+            raw_text = json.dumps(sample_cfg, ensure_ascii=False, indent=4)
+            cfg_file.write_text(raw_text, encoding="utf-8")
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["JLPOWER_DRM_SYSFS"] = str(sysfs)
+            r = subprocess.run(["sh", "-c", f'. "{script}"'], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            updated = json.loads(cfg_file.read_text(encoding="utf-8"))
+            edp, dp = updated[0]["data"]
+            self.assertNotIn("mode", edp)
+            self.assertEqual(edp["abmLevel"], 0)
+            self.assertIs(edp["highDynamicRange"], False)
+            self.assertIs(edp["wideColorGamut"], False)
+            self.assertEqual(edp["vrrPolicy"], "Never")
+            self.assertEqual(edp["scale"], 1.75)
+            self.assertEqual(edp["transform"], "Rotated270")
+            self.assertEqual(dp, sample_cfg[0]["data"][1])
+
+            bak = cfg_dir / "kwinoutputconfig.json.bak"
+            self.assertTrue(bak.exists())
+            self.assertEqual(bak.read_text(encoding="utf-8"), raw_text)
+
+        # 2. NVIDIA (direct mode): untouched, no .bak created
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sysfs = self._make_fake_drm(tmp_path, "0000:01:00.0")
+            home = tmp_path / "home"
+            cfg_dir = home / ".config"
+            cfg_dir.mkdir(parents=True)
+            cfg_file = cfg_dir / "kwinoutputconfig.json"
+            raw_text = json.dumps(sample_cfg, ensure_ascii=False, indent=4)
+            cfg_file.write_text(raw_text, encoding="utf-8")
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["JLPOWER_DRM_SYSFS"] = str(sysfs)
+            r = subprocess.run(["sh", "-c", f'. "{script}"'], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(cfg_file.read_text(encoding="utf-8"), raw_text)
+            self.assertFalse((cfg_dir / "kwinoutputconfig.json.bak").exists())
+
+    def test_kwin_drm_exports_only_on_igpu(self) -> None:
+        script = ROOT / "etc/plasma-env/kwin-drm.sh"
+        cmd = f'. "{script}"; printf "%s|%s" "${{KWIN_DRM_DEVICES:-}}" "${{KWIN_USE_OVERLAYS:-}}"'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sysfs = self._make_fake_drm(Path(tmp), "0000:06:00.0")
+            env = os.environ.copy()
+            env.pop("KWIN_DRM_DEVICES", None)
+            env.pop("KWIN_USE_OVERLAYS", None)
+            env["JLPOWER_DRM_SYSFS"] = str(sysfs)
+            env["JLPOWER_DRI_BY_PATH"] = str(Path(tmp) / "no-by-path")
+            r = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, "/dev/dri/card1|0")
+            self.assertNotIn(":", r.stdout.split("|", 1)[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sysfs = self._make_fake_drm(Path(tmp), "0000:01:00.0")
+            env = os.environ.copy()
+            env.pop("KWIN_DRM_DEVICES", None)
+            env.pop("KWIN_USE_OVERLAYS", None)
+            env["JLPOWER_DRM_SYSFS"] = str(sysfs)
+            env["JLPOWER_DRI_BY_PATH"] = str(Path(tmp) / "no-by-path")
+            r = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, "|")
+
+
+class TestTrayAndService(unittest.TestCase):
+    @staticmethod
+    def _load_tray_module():
+        from importlib.machinery import SourceFileLoader
+        gi_mod = types.ModuleType("gi")
+        gi_mod.require_version = lambda *_a, **_kw: None
+        gi_repo = types.ModuleType("gi.repository")
+        gi_repo.AyatanaAppIndicator3 = MagicMock()
+        gi_repo.Gtk = MagicMock()
+        gi_repo.GLib = MagicMock()
+        gi_mod.repository = gi_repo
+
+        with patch.dict(sys.modules, {"gi": gi_mod, "gi.repository": gi_repo}):
+            loader = SourceFileLoader("jlpower_tray_test", str(ROOT / "tray/jlpower-tray"))
+            spec = importlib.util.spec_from_loader("jlpower_tray_test", loader)
+            assert spec is not None
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+
+    def test_jlpowerd_service_does_not_wait_for_multi_user(self) -> None:
+        unit_text = (ROOT / "systemd/jlpowerd.service").read_text(encoding="utf-8")
+        self.assertNotIn("After=multi-user.target", unit_text)
+        self.assertIn("After=dbus.socket systemd-modules-load.service local-fs.target", unit_text)
+        self.assertIn("WantedBy=multi-user.target", unit_text)
+        self.assertIn("/proc/sys/vm", unit_text)
+
+    def test_sleep_safe_configs_keep_aspm_and_nic_untouched(self) -> None:
+        profiles_text = (ROOT / "etc/profiles.toml").read_text(encoding="utf-8")
+        udev_text = (ROOT / "etc/udev/61-jlpower-autosuspend.rules").read_text(encoding="utf-8")
+        hook_text = (ROOT / "systemd/50-jlpower-resume.sh").read_text(encoding="utf-8")
+        self.assertNotIn("pcie_aspm", profiles_text)
+        self.assertNotIn("0000:05:00.0", udev_text)
+        self.assertNotIn("0000:06:00.0", udev_text)
+        self.assertNotIn("pcie_aspm", hook_text)
+
+    def test_battery_optimizations_lock_gpu_effective_epp_aspm_vm(self) -> None:
+        import jlpower.engine as eng_mod
+
+        eng = Engine(self.cfg) if hasattr(self, "cfg") else Engine(load_config(ROOT / "etc"))
+        # 1. _lock_gpu uses 180,1200 and 405,810 ranges
+        calls = []
+        ok_proc = subprocess.CompletedProcess(["nvidia-smi"], 0, "180, 405, 10.0\n", "")
+
+        def fake_nvsmi(*args):
+            calls.append(args)
+            return ok_proc
+
+        with patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(Engine, "_nvsmi", side_effect=fake_nvsmi):
+            st = eng._lock_gpu(1200, 810)
+        self.assertTrue(st.ok)
+        self.assertIn(("-lgc", "180,1200"), calls)
+        self.assertIn(("-lmc", "405,810"), calls)
+
+        # 2. effective_epp: battery/silent always cap at power; office follows key or falls back on 0x00
+        self.assertEqual(eng.effective_epp("battery", 0x20)[0], "power")
+        self.assertEqual(eng.effective_epp("battery", 0x00)[0], "power")
+        self.assertEqual(eng.effective_epp("silent", 0x30)[0], "power")
+        self.assertEqual(eng.effective_epp("office", 0x30), ("performance", "key"))
+        self.assertEqual(eng.effective_epp("office", 0x00)[0], "balance_performance")
+
+        # 3. Daemon._poll_ec_sync enforces power on battery even when EC is 0x00
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                d = Daemon(str(ROOT / "etc"))
+                d.engine.state.profile = "battery"
+                with patch.object(type(d.engine.ec), "available", new=True), \
+                     patch.object(d.engine.ec, "current_mode", return_value={"value": 0x00, "label": "内部0"}), \
+                     patch.object(d.engine.cpu, "policies", return_value=[]), \
+                     patch.object(d.engine.cpu, "set_epp", return_value=Step("CPU.epp=power", True, "ok")) as m_epp:
+                    self.assertTrue(d._poll_ec_sync())
+                m_epp.assert_called_once_with("power")
+
+        # 4. _set_vm_tuning and _set_pcie_aspm
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            dirty_p = tp / "dirty"
+            laptop_p = tp / "laptop"
+            aspm_p = tp / "policy"
+            dirty_p.write_text("500\n", encoding="utf-8")
+            laptop_p.write_text("0\n", encoding="utf-8")
+            aspm_p.write_text("default [performance] powersave powersupersave\n", encoding="utf-8")
+
+            with patch.object(eng_mod, "VM_DIRTY_WRITEBACK_PATH", str(dirty_p)), \
+                 patch.object(eng_mod, "VM_LAPTOP_MODE_PATH", str(laptop_p)), \
+                 patch.object(eng_mod, "ASPM_POLICY_PATH", str(aspm_p)):
+                st_vm = eng._set_vm_tuning(1500, 5)
+                self.assertTrue(st_vm.ok)
+                self.assertEqual(dirty_p.read_text(encoding="utf-8").strip(), "1500")
+                self.assertEqual(laptop_p.read_text(encoding="utf-8").strip(), "5")
+
+                def fake_write_aspm(path, val):
+                    Path(path).write_text(f"default performance [{val}] powersupersave\n", encoding="utf-8")
+
+                with patch.object(eng_mod, "write_text", side_effect=fake_write_aspm):
+                    st_aspm = eng._set_pcie_aspm("powersave")
+                self.assertTrue(st_aspm.ok)
+                self.assertFalse(eng._set_pcie_aspm("invalid").ok)
+
+    def test_tray_refresh_returns_false_and_log_rotates(self) -> None:
+        tray_path = ROOT / "tray/jlpower-tray"
+        src = tray_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(tray_path))
+
+        tray_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Tray")
+        refresh_fn = next(n for n in tray_cls.body if isinstance(n, ast.FunctionDef) and n.name == "refresh")
+        tick_fn = next(n for n in tray_cls.body if isinstance(n, ast.FunctionDef) and n.name == "_tick")
+
+        refresh_returns = [n.value.value for n in ast.walk(refresh_fn) if isinstance(n, ast.Return) and isinstance(n.value, ast.Constant)]
+        tick_returns = [n.value.value for n in ast.walk(tick_fn) if isinstance(n, ast.Return) and isinstance(n.value, ast.Constant)]
+        self.assertEqual(refresh_returns, [False])
+        self.assertEqual(tick_returns, [True])
+
+        mod = self._load_tray_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "tray.log"
+            with patch.object(mod, "LOG", str(log_file)), patch.object(mod, "LOG_MAX_BYTES", 64):
+                mod.log("first-line-" + "x" * 70)
+                self.assertTrue(log_file.exists())
+                self.assertFalse(Path(str(log_file) + ".1").exists())
+
+                mod.log("second-line")
+                rotated = Path(str(log_file) + ".1")
+                self.assertTrue(rotated.exists())
+                self.assertIn("first-line-", rotated.read_text(encoding="utf-8"))
+                self.assertIn("second-line", log_file.read_text(encoding="utf-8"))
+
+            fake = object.__new__(mod.Tray)
+            fake.client = MagicMock()
+            fake.client.status.side_effect = mod.DaemonUnavailable("GetStatus 失败")
+            fake.status = {}
+            fake._last_err = None
+            fake.head = MagicMock()
+            fake.items = {name: MagicMock() for name, _l, _d in mod.PROFILES}
+            fake.mux_head = MagicMock()
+            fake.ind = MagicMock()
+
+            log_file2 = Path(tmp) / "tray2.log"
+            with patch.object(mod, "LOG", str(log_file2)):
+                self.assertIs(mod.Tray.refresh(fake), False)
+                self.assertIs(mod.Tray.refresh(fake), False)
+                lines = log_file2.read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(lines), 1)
+                self.assertIn("daemon 不可用: GetStatus 失败", lines[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
