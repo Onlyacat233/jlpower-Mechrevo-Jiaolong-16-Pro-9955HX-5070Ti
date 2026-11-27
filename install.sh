@@ -21,6 +21,7 @@ DOC=/usr/share/doc/jlpower
 KWIN=/usr/share/kwin/scripts/jlpower-shortcuts
 DBUS=/usr/share/dbus-1/system.d/org.jlpower.conf
 UNIT=/etc/systemd/system/jlpowerd.service
+PCIEHP_UNIT=/etc/systemd/system/jlpower-pciehp.service
 DRY=0
 PURGE=0
 UNINSTALL=0
@@ -102,17 +103,19 @@ EOF
 if [ "$UNINSTALL" = 1 ]; then
   say "停止并移除服务"
   run systemctl disable --now jlpowerd.service 2>/dev/null || true
+  run systemctl disable --now jlpower-pciehp.service 2>/dev/null || true
   # 托盘与转发器是用户会话里的普通进程，systemctl 管不到，要单独杀
   run pkill -f '/usr/local/bin/jlpower-user' 2>/dev/null || true
   run pkill -f 'jlpower-tray' 2>/dev/null || true
-  run rm -f "$UNIT" "$DBUS"
+  run rm -f "$UNIT" "$PCIEHP_UNIT" "$DBUS"
   run rm -rf "$PREFIX_LIB" "$KWIN"
   run sh -c "rm -f /usr/share/fish/vendor_completions.d/jlpower*.fish"
   run sh -c "rm -f /usr/share/bash-completion/completions/jlpower*"
   run sh -c "rm -f /usr/share/zsh/site-functions/_jlpower*"
   run rm -f "$PREFIX_BIN/jlpower" "$PREFIX_BIN/jlpowerd" "$PREFIX_BIN/jlpower-probe" \
     "$PREFIX_BIN/jlpower-tune" "$PREFIX_BIN/jlpower-user" "$PREFIX_BIN/jlpower-powerstat" \
-    "$PREFIX_BIN/jlpower-top" "$PREFIX_BIN/jlpower-rescue" "$PREFIX_BIN/jlpower-kwin-reset"
+    "$PREFIX_BIN/jlpower-top" "$PREFIX_BIN/jlpower-rescue" "$PREFIX_BIN/jlpower-kwin-reset" \
+    "$PREFIX_BIN/jlpower-pciehp"
   run rm -f /usr/lib/systemd/system-sleep/50-jlpower-resume.sh
   run rm -f /etc/udev/rules.d/61-jlpower-autosuspend.rules
   run rm -f /etc/sysctl.d/99-jlpower-power.conf
@@ -146,8 +149,12 @@ fi
 if [ "$MODE" = disable ]; then
   say "关停 jlpower（不改动任何配置文件）"
   run systemctl disable --now jlpowerd 2>/dev/null || true
+  run systemctl disable --now jlpower-pciehp.service 2>/dev/null || true
   if [ -f "$UNIT" ]; then
     run mv "$UNIT" "$UNIT.disabled"
+  fi
+  if [ -f "$PCIEHP_UNIT" ]; then
+    run mv "$PCIEHP_UNIT" "$PCIEHP_UNIT.disabled"
   fi
   run systemctl daemon-reload
   run rm -f /etc/modules-load.d/jlpower.conf
@@ -174,8 +181,12 @@ if [ "$MODE" = enable ]; then
   if [ -f "$UNIT.disabled" ]; then
     run mv "$UNIT.disabled" "$UNIT"
   fi
+  if [ -f "$PCIEHP_UNIT.disabled" ]; then
+    run mv "$PCIEHP_UNIT.disabled" "$PCIEHP_UNIT"
+  fi
   run systemctl daemon-reload
   run systemctl enable jlpowerd.service
+  run systemctl enable --now jlpower-pciehp.service 2>/dev/null || true
   run systemctl restart jlpowerd.service || warn "jlpowerd 重启失败，看 journalctl -u jlpowerd -n 30"
   run sh -c 'echo acpi_call > /etc/modules-load.d/jlpower.conf'
   run modprobe acpi_call 2>/dev/null || true
@@ -226,7 +237,7 @@ run find "$PREFIX_LIB" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null
 run install -m 755 "$SRC/bin/jlpower" "$SRC/bin/jlpowerd" "$SRC/bin/jlpower-probe" \
     "$SRC/bin/jlpower-tune" "$SRC/bin/jlpower-user" "$SRC/bin/jlpower-powerstat" \
     "$SRC/bin/jlpower-top" "$SRC/bin/jlpower-rescue" \
-    "$SRC/bin/jlpower-kwin-reset" "$PREFIX_BIN/"
+    "$SRC/bin/jlpower-kwin-reset" "$SRC/bin/jlpower-pciehp" "$PREFIX_BIN/"
 # cp -r 会保留源文件模式；仓库里可能是 600，会让普通用户读不到库
 run chmod -R a+rX "$PREFIX_LIB"
 run rm -rf "$PREFIX_LIB/tray"
@@ -237,6 +248,7 @@ run install -m 644 "$SRC/README.md" "$DOC/README.md"
 run chmod -R a+rX "$DOC"
 run install -m 644 "$SRC/dbus/org.jlpower.conf" "$DBUS"
 run install -m 644 "$SRC/systemd/jlpowerd.service" "$UNIT"
+run install -m 644 "$SRC/systemd/jlpower-pciehp.service" "$PCIEHP_UNIT"
 # 唤醒后重放 SMU 设置（CO/PPT 不持久）
 run install -m 755 "$SRC/systemd/50-jlpower-resume.sh" /usr/lib/systemd/system-sleep/50-jlpower-resume.sh
 # KWin 脚本必须用 kpackagetool6 装到用户级，否则 KPackageStructure 不认；
@@ -309,10 +321,12 @@ run dbus-send --system --type=method_call --dest=org.freedesktop.DBus / \
     org.freedesktop.DBus.ReloadConfig 2>/dev/null || true
 if [ "$NOSTART" = 1 ]; then
   run systemctl enable jlpowerd.service
+  run systemctl enable jlpower-pciehp.service
   warn "按 --no-start 装好了但没启动。先跑只读探测：sudo jlpower-probe"
   warn "确认 EC 通道正常后再启动：sudo systemctl start jlpowerd"
 else
   run systemctl enable jlpowerd.service
+  run systemctl enable --now jlpower-pciehp.service || warn "jlpower-pciehp 启动失败"
   run systemctl restart jlpowerd.service || warn "jlpowerd 重启失败"
   sleep 1
   if [ "$DRY" = 0 ]; then

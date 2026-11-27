@@ -1,0 +1,98 @@
+#!/bin/sh
+# 扫描或解绑 NVIDIA 独显上游根端口上的 pciehp 服务设备。
+# 原因：独显直连模式下 s2idle 唤醒瞬间 Presence Detect 翻转，pciehp 误判热拔除
+#       并摘掉 0000:01:00.0，导致 NVIDIA dpm_resume 永久阻塞（睡死）。
+# 用法：
+#   jlpower-pciehp [--scan | --status | --unbind]
+
+set -eu
+
+PCI_ROOT="${JLPOWER_PCI_ROOT:-/sys/bus/pci/devices}"
+PCIEHP_DRV="${JLPOWER_PCIEHP_DRV:-/sys/bus/pci_express/drivers/pciehp}"
+
+mode="scan"
+case "${1:-}" in
+    ""|--scan)   mode="scan" ;;
+    --status)    mode="status" ;;
+    --unbind)    mode="unbind" ;;
+    -h|--help)
+        echo "用法: jlpower-pciehp [--scan | --status | --unbind]"
+        exit 0
+        ;;
+    *)
+        echo "未知参数: $1" >&2
+        exit 2
+        ;;
+esac
+
+find_bound_services() {
+    for dev in "$PCI_ROOT"/*; do
+        [ -e "$dev/vendor" ] || continue
+        [ "$(cat "$dev/vendor" 2>/dev/null || true)" = "0x10de" ] || continue
+        case "$(cat "$dev/class" 2>/dev/null || true)" in
+            0x0300*|0x0302*) ;;
+            *) continue ;;
+        esac
+
+        real=$(readlink -f "$dev" 2>/dev/null || true)
+        [ -n "$real" ] || continue
+        portdir=${real%/*}
+        port=${portdir##*/}
+
+        if [ "$mode" = "scan" ]; then
+            echo "独显:        ${real##*/}"
+            echo "上游根端口:  $port"
+        fi
+
+        for s in "$portdir/$port":pcie*; do
+            [ -e "$s" ] || continue
+            svc=${s##*/}
+            drv=""
+            if [ -e "$s/driver" ]; then
+                drv=$(basename "$(readlink -f "$s/driver" 2>/dev/null || true)" 2>/dev/null || true)
+            fi
+            if [ "$mode" = "scan" ]; then
+                if [ "$drv" = "pciehp" ]; then
+                    printf '  %-28s ->  pciehp  <== 需解绑\n' "$svc"
+                else
+                    printf '  %-28s ->  %s\n' "$svc" "${drv:-未绑定}"
+                fi
+            elif [ "$drv" = "pciehp" ]; then
+                echo "$svc"
+            fi
+        done
+    done
+}
+
+if [ "$mode" = "scan" ]; then
+    find_bound_services
+    exit 0
+fi
+
+if [ ! -d "$PCIEHP_DRV" ]; then
+    [ "$mode" = "status" ] && echo "ok: 系统未启用 pciehp 驱动"
+    exit 0
+fi
+
+bound=$(find_bound_services || true)
+
+if [ "$mode" = "status" ]; then
+    if [ -n "$bound" ]; then
+        echo "bound: $(echo "$bound" | tr '\n' ' ')"
+        exit 1
+    fi
+    echo "ok: 独显根端口未绑定 pciehp"
+    exit 0
+fi
+
+# --unbind：幂等解绑，绝不阻断睡眠流程
+if [ -z "$bound" ]; then
+    exit 0
+fi
+
+for svc in $bound; do
+    if [ -w "$PCIEHP_DRV/unbind" ]; then
+        printf '%s' "$svc" > "$PCIEHP_DRV/unbind" 2>/dev/null || true
+    fi
+done
+exit 0

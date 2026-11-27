@@ -364,6 +364,8 @@ def cmd_selftest(cli) -> int:
     import os
     add(os.path.exists("/usr/lib/systemd/system-sleep/50-jlpower-resume.sh"),
         "唤醒重放 hook", "/usr/lib/systemd/system-sleep/")
+    add(os.path.exists("/etc/systemd/system/jlpower-pciehp.service"),
+        "独显 pciehp 守卫", "jlpower-pciehp.service")
     add(os.path.exists("/usr/share/fish/vendor_completions.d/jlpower.fish"), "fish 补全", "")
     add(os.path.exists("/usr/share/bash-completion/completions/jlpower"), "bash 补全", "")
     add(os.path.exists("/usr/share/zsh/site-functions/_jlpower"), "zsh 补全", "")
