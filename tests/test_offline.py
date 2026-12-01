@@ -993,6 +993,24 @@ class TestKsmAndPpd(unittest.TestCase):
         )
         self.assertNotIn(cookie, bridge._holds)
 
+    def test_daemon_write_hud(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                d = Daemon(str(ROOT / "etc"))
+                d.engine.state.profile = "game"
+                with patch.object(type(d.engine.ec), "available", new=True), \
+                     patch.object(d.engine.ec, "current_mode", return_value={"value": 0x30}), \
+                     patch.object(d.engine.ec, "fan_level", return_value={"cpu": 4200, "gpu": 4500}):
+                    d._write_hud()
+                rdir = Path(tmp) / "run"
+                mode_txt = (rdir / "hud_mode.txt").read_text(encoding="utf-8").strip()
+                fan_txt = (rdir / "hud_fan.txt").read_text(encoding="utf-8").strip()
+                self.assertTrue(mode_txt.startswith("game [Beast] KSM:"))
+                self.assertEqual(fan_txt, "CPU 4200 / GPU 4500 RPM")
+
 
 if __name__ == "__main__":
     unittest.main()

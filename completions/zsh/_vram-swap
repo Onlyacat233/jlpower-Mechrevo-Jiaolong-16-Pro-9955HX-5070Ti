@@ -1,0 +1,29 @@
+#compdef vram-swap
+# vram-swap —— 按需借用显存作二线 Swap（应急）（jlpower 自动生成）
+
+_vram_swap() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s -A '-*' \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+            'on:开启显存 Swap（默认 4 GiB）'
+            'off:关闭并归还显存'
+            'status:查看状态与剩余显存'
+        )
+        _describe -t commands "vram-swap" subcmds
+        ;;
+    args)
+        case $words[1] in
+        on) compadd -- 2 4 6 8 --force ;;
+        esac
+        ;;
+    esac
+}
+
+_vram_swap "$@"

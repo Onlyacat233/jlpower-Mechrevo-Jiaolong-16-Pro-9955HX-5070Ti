@@ -81,6 +81,19 @@ SPEC = {
     },
     "jlpowerd": {"desc": "功耗守护进程（systemd 调用）", "opts": [("--etc", None, "配置目录")], "subs": {}},
     "jlpower-user": {"desc": "会话总线转发器（自启动）", "opts": [("-h", "--help", "显示帮助")], "subs": {}},
+    "vram-swap": {
+        "desc": "按需借用显存作二线 Swap（应急）",
+        "opts": [("-h", "--help", "显示帮助")],
+        "subs": {
+            "on": {
+                "desc": "开启显存 Swap（默认 4 GiB）",
+                "args": ["2", "4", "6", "8"],
+                "opts": [("--force", None, "电池模式下强制开启")],
+            },
+            "off": {"desc": "关闭并归还显存", "args": []},
+            "status": {"desc": "查看状态与剩余显存", "args": []},
+        },
+    },
 }
 
 

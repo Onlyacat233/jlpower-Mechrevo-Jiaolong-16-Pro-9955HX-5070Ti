@@ -21,7 +21,7 @@ gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
-from .core import Config, hardware_check, load_config, log, setup_logging, state_dir  # noqa: E402
+from .core import Config, hardware_check, load_config, log, run_dir, setup_logging, state_dir  # noqa: E402
 from .engine import Engine  # noqa: E402
 
 from .iface import BUS_NAME, IFACE, OBJ_PATH, PPD_BUS_NAME, PPD_LEGACY_BUS_NAME, XML  # noqa: E402
@@ -61,7 +61,48 @@ class Daemon:
                                   GLib.Variant("(s)", (json.dumps(obj, ensure_ascii=False),)))
             if signal == "ProfileChanged":
                 self.ppd.notify_profile_changed()
+                self._write_hud()
         return json.dumps(obj, ensure_ascii=False)
+
+    def _write_hud(self) -> None:
+        """导出供 MangoHud 读取的轻量纯 ASCII 状态文件（不碰 nvidia-smi，保住 D3cold）。"""
+        try:
+            profile = str(self.engine.state.profile or "unknown")
+            ec_tag = "N/A"
+            fans: dict[str, Any] = {}
+            if self.engine.ec.available:
+                val = (self.engine.ec.current_mode() or {}).get("value")
+                ec_map = {0xA0: "Office", 0x20: "Balanced", 0x30: "Beast", 0x10: "Beast"}
+                if val is not None:
+                    ec_tag = ec_map.get(int(val), f"0x{int(val):02X}")
+                fans = self.engine.ec.fan_level() or {}
+            ksm_tag = "off"
+            try:
+                with open("/sys/kernel/mm/ksm/run", encoding="utf-8") as fh:
+                    if fh.read().strip() == "1":
+                        ksm_tag = "on"
+            except OSError:
+                pass
+            cpu_rpm = fans.get("cpu")
+            gpu_rpm = fans.get("gpu")
+            fan_txt = (
+                f"CPU {cpu_rpm if cpu_rpm is not None else '-'} / "
+                f"GPU {gpu_rpm if gpu_rpm is not None else '-'} RPM"
+                if (cpu_rpm is not None or gpu_rpm is not None)
+                else "N/A"
+            )
+            rdir = run_dir(self.cfg)
+            rdir.mkdir(parents=True, exist_ok=True)
+            for fname, content in (
+                ("hud_mode.txt", f"{profile} [{ec_tag}] KSM:{ksm_tag}\n"),
+                ("hud_fan.txt", f"{fan_txt}\n"),
+            ):
+                tmp = rdir / f".{fname}.tmp"
+                tmp.write_text(content, encoding="utf-8")
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, rdir / fname)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_bus_acquired(self, conn: Gio.DBusConnection, name: str) -> None:
         self.conn = conn
@@ -282,6 +323,8 @@ class Daemon:
                                       }, ensure_ascii=False),)))
         except Exception:  # noqa: BLE001
             log().exception("物理键同步异常")
+        finally:
+            self._write_hud()
         return True
 
     def _poll_thermal(self) -> bool:
@@ -472,6 +515,7 @@ class Daemon:
         try:
             res = self.engine.apply_auto()
             self._last_ac = self.engine.detect.ac_online()
+            self._write_hud()
             log().info("启动应用：%s", res.get("profile"))
         except Exception:  # noqa: BLE001
             log().exception("启动时应用 profile 失败")
