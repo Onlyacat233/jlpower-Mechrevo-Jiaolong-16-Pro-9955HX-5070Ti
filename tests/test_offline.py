@@ -921,5 +921,78 @@ class TestLinuxFixIntegration(unittest.TestCase):
                     m_unlock.assert_not_called()
 
 
+class TestKsmAndPpd(unittest.TestCase):
+    def test_set_ksm_on_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ksm = Path(tmp)
+            for name in ("run", "sleep_millisecs", "pages_to_scan", "use_zero_pages", "smart_scan"):
+                (ksm / name).write_text("0\n", encoding="utf-8")
+            with patch("jlpower.engine.KSM_DIR", str(ksm)):
+                st_on = Engine._set_ksm(True)
+                self.assertTrue(st_on.ok)
+                self.assertEqual((ksm / "run").read_text(encoding="utf-8").strip(), "1")
+                self.assertEqual((ksm / "sleep_millisecs").read_text(encoding="utf-8").strip(), "200")
+                self.assertEqual((ksm / "pages_to_scan").read_text(encoding="utf-8").strip(), "100")
+                self.assertEqual((ksm / "use_zero_pages").read_text(encoding="utf-8").strip(), "1")
+                self.assertEqual((ksm / "smart_scan").read_text(encoding="utf-8").strip(), "1")
+
+                st_off = Engine._set_ksm(False)
+                self.assertTrue(st_off.ok)
+                self.assertEqual((ksm / "run").read_text(encoding="utf-8").strip(), "0")
+
+    def test_ppd_mapping_and_bridge(self) -> None:
+        from jlpower.ppd import PowerProfilesBridge, jlpower_to_ppd, ppd_to_jlpower
+
+        self.assertEqual(jlpower_to_ppd("battery"), "power-saver")
+        self.assertEqual(jlpower_to_ppd("silent"), "power-saver")
+        self.assertEqual(jlpower_to_ppd("office"), "balanced")
+        self.assertEqual(jlpower_to_ppd("present"), "balanced")
+        self.assertEqual(jlpower_to_ppd("game"), "performance")
+        self.assertEqual(jlpower_to_ppd("ai"), "performance")
+
+        self.assertEqual(ppd_to_jlpower("power-saver", True), "silent")
+        self.assertEqual(ppd_to_jlpower("power-saver", False), "battery")
+        self.assertEqual(ppd_to_jlpower("balanced", True), "office")
+        self.assertEqual(ppd_to_jlpower("performance", True), "game")
+
+        fake_daemon = types.SimpleNamespace(
+            engine=types.SimpleNamespace(
+                state=types.SimpleNamespace(profile="ai"),
+                detect=types.SimpleNamespace(ac_online=lambda: True),
+            ),
+            apply_from_ppd=MagicMock(),
+        )
+        bridge = PowerProfilesBridge(fake_daemon)
+        # Already in 'ai' -> 'performance': must not override 'ai' with 'game'
+        bridge._apply_ppd_profile("performance")
+        fake_daemon.apply_from_ppd.assert_not_called()
+
+        # Switching to 'balanced' -> 'office'
+        bridge._apply_ppd_profile("balanced")
+        fake_daemon.apply_from_ppd.assert_called_once_with("office")
+
+        # HoldProfile / ReleaseProfile cookie tracking
+        from gi.repository import GLib
+        inv = MagicMock()
+        bridge._on_method(
+            None, ":1.1", "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+            "HoldProfile",
+            GLib.Variant("(sss)", ("performance", "compile", "vivado")),
+            inv,
+        )
+        cookie = inv.return_value.call_args[0][0].unpack()[0]
+        self.assertIn(cookie, bridge._holds)
+        inv2 = MagicMock()
+        bridge._on_method(
+            None, ":1.1", "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+            "ReleaseProfile",
+            GLib.Variant("(u)", (cookie,)),
+            inv2,
+        )
+        self.assertNotIn(cookie, bridge._holds)
+
+
 if __name__ == "__main__":
     unittest.main()

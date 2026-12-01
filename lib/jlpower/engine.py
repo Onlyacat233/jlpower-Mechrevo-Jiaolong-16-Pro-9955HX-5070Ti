@@ -18,6 +18,7 @@ ASPM_POLICY_PATH = "/sys/module/pcie_aspm/parameters/policy"
 IGPU_DPM_LEVELS = ("auto", "low", "high")
 VM_DIRTY_WRITEBACK_PATH = "/proc/sys/vm/dirty_writeback_centisecs"
 VM_LAPTOP_MODE_PATH = "/proc/sys/vm/laptop_mode"
+KSM_DIR = "/sys/kernel/mm/ksm"
 
 
 class Engine:
@@ -116,6 +117,9 @@ class Engine:
             dirty_cs = int(prof["vm_dirty_writeback"]) if "vm_dirty_writeback" in prof else None
             laptop_m = int(prof["vm_laptop_mode"]) if "vm_laptop_mode" in prof else None
             do("VM.回写策略", lambda: self._set_vm_tuning(dirty_cs, laptop_m))
+        if "ksm" in prof:
+            ksm_on = bool(prof["ksm"])
+            do(f"VM.ksm={'on' if ksm_on else 'off'}", lambda: self._set_ksm(ksm_on))
 
         # 3.5) 显示刷新率与 GPU 锁频（混合模式下默认不调 nvidia-smi，避免把独显从 D3cold 唤醒；
         # 若档位显式设置 dgpu_lock_in_hybrid=true 且处于插电态，允许施加/解除锁频以服务 AI/渲染）
@@ -213,6 +217,7 @@ class Engine:
             self._set_igpu_dpm("auto"),
             self._set_pcie_aspm("performance"),
             self._set_vm_tuning(500, None),
+            self._set_ksm(False),
         ]
         ok = all(s.ok or s.skipped for s in steps)
         on_ac = self.cfg.get("general.on_ac", "office")
@@ -345,6 +350,31 @@ class Engine:
         if not parts:
             return Step("VM.回写策略", True, "无可用 sysctl 节点，跳过", skipped=True)
         return Step("VM.回写策略", True, " ".join(parts))
+
+    @staticmethod
+    def _set_ksm(enabled: bool) -> Step:
+        ksm_dir = Path(KSM_DIR)
+        if not ksm_dir.exists():
+            return Step("VM.ksm", True, "内核未启用 KSM", skipped=True)
+        try:
+            if enabled:
+                for key, val in (
+                    ("sleep_millisecs", "200"),
+                    ("pages_to_scan", "100"),
+                    ("use_zero_pages", "1"),
+                    ("smart_scan", "1"),
+                ):
+                    p = ksm_dir / key
+                    if p.exists():
+                        write_text(str(p), val)
+                write_text(str(ksm_dir / "run"), "1")
+                return Step("VM.ksm=on", True, "run=1 (sleep=200ms, scan=100)")
+            write_text(str(ksm_dir / "run"), "0")
+            return Step("VM.ksm=off", True, "run=0")
+        except (FileNotFoundError, PermissionError) as exc:
+            return Step("VM.ksm", True, f"跳过 ({exc})", skipped=True)
+        except OSError as exc:
+            return Step("VM.ksm", False, str(exc))
 
     def _lock_gpu(self, core_max, mem_max, mem_min=None) -> Step:
         if not shutil.which("nvidia-smi"):

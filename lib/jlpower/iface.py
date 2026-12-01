@@ -57,3 +57,42 @@ XML = f"""<node>
     </signal>
   </interface>
 </node>"""
+
+PPD_BUS_NAME = "org.freedesktop.UPower.PowerProfiles"
+PPD_OBJ_PATH = "/org/freedesktop/UPower/PowerProfiles"
+PPD_IFACE = "org.freedesktop.UPower.PowerProfiles"
+
+PPD_LEGACY_BUS_NAME = "net.hadess.PowerProfiles"
+PPD_LEGACY_OBJ_PATH = "/net/hadess/PowerProfiles"
+PPD_LEGACY_IFACE = "net.hadess.PowerProfiles"
+
+
+def ppd_xml(iface_name: str = PPD_IFACE) -> str:
+    return f"""<node>
+  <interface name="{iface_name}">
+    <method name="HoldProfile">
+      <arg type="s" direction="in" name="profile"/>
+      <arg type="s" direction="in" name="reason"/>
+      <arg type="s" direction="in" name="application_id"/>
+      <arg type="u" direction="out" name="cookie"/>
+    </method>
+    <method name="ReleaseProfile">
+      <arg type="u" direction="in" name="cookie"/>
+    </method>
+    <method name="SetActionEnabled">
+      <arg type="s" direction="in" name="action"/>
+      <arg type="b" direction="in" name="enabled"/>
+    </method>
+    <signal name="ProfileReleased">
+      <arg type="u" name="cookie"/>
+    </signal>
+    <property name="ActiveProfile" type="s" access="readwrite"/>
+    <property name="PerformanceInhibited" type="s" access="read"/>
+    <property name="PerformanceDegraded" type="s" access="read"/>
+    <property name="Profiles" type="aa{{sv}}" access="read"/>
+    <property name="Actions" type="as" access="read"/>
+    <property name="ActiveProfileHolds" type="aa{{sv}}" access="read"/>
+    <property name="Version" type="s" access="read"/>
+    <property name="BatteryAware" type="b" access="readwrite"/>
+  </interface>
+</node>"""

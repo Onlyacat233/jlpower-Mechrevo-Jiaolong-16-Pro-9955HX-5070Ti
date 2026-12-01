@@ -37,6 +37,7 @@ refresh_hz    = 300
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"
 vm_dirty_writeback = 500
+ksm           = true
 
 [profiles.ai]
 label = "AI / 渲染"
@@ -60,6 +61,7 @@ refresh_hz    = 300
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"
 vm_dirty_writeback = 500
+ksm           = true
 
 [profiles.office]
 label = "插电办公"
@@ -77,6 +79,7 @@ refresh_hz    = 240
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"
 vm_dirty_writeback = 500
+ksm           = true
 
 [profiles.battery]
 label = "拔电续航"
@@ -97,6 +100,7 @@ dgpu_mem_max  = 810
 igpu_dpm      = "low"
 pcie_aspm     = "powersave"
 vm_dirty_writeback = 1500
+ksm           = false
 
 [profiles.silent]
 label = "夜深静音"
@@ -117,6 +121,7 @@ dgpu_mem_max  = 810
 igpu_dpm      = "low"
 pcie_aspm     = "powersave"
 vm_dirty_writeback = 1500
+ksm           = false
 
 [profiles.present]
 label = "会议 / 演示"
@@ -136,4 +141,5 @@ dgpu_mem_max  = 810
 igpu_dpm      = "auto"
 pcie_aspm     = "performance"
 vm_dirty_writeback = 500
+ksm           = true
 
