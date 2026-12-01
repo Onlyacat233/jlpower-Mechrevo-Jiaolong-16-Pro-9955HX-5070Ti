@@ -1012,5 +1012,59 @@ class TestKsmAndPpd(unittest.TestCase):
                 self.assertEqual(fan_txt, "CPU 4200 / GPU 4500 RPM")
 
 
+class TestTopPower(unittest.TestCase):
+    @staticmethod
+    def _load_top_mod():
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("jlpower_top_mod", str(ROOT / "bin" / "jlpower-top"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_top_msr_all_cores_and_cpu0_fallback(self) -> None:
+        mod = self._load_top_mod()
+        # 1) Root + MSR: 16 physical cores sum accurately; SoC = pkg - all_cores
+        e_unit = 0.5 ** 16
+        # Each core +200000 ticks (~3.05 W over 1s), 16 cores = 48.83 W; pkg = 80.0 W
+        vals = {mod.RAPL_PKG: [1_000_000_000.0, 1_080_000_000.0],
+                mod.RAPL_CORE: [1_000_000.0, 4_000_000.0]}
+        c0 = {i: 1000 for i in range(16)}
+        c1 = {i: 201000 for i in range(16)}
+        msr_seq = iter([(e_unit, c0), (e_unit, c1)])
+        t_vals = iter([100.0, 101.0])
+        with patch.object(mod.time, "time", side_effect=lambda: next(t_vals, 101.0)), \
+             patch.object(mod, "num", side_effect=lambda p: vals[p].pop(0) if p in vals else None), \
+             patch.object(mod, "_read_amd_msr_cores", side_effect=lambda: next(msr_seq)), \
+             patch.object(mod, "_phys_core_cpus", return_value=list(range(16))), \
+             patch.object(mod, "hwmon", return_value=None), \
+             patch.object(mod, "ec_read", return_value=None), \
+             patch.object(mod, "rd", return_value=""):
+            mod.collect()
+            res = mod.collect()
+        self.assertAlmostEqual(res["cpu"]["pkg"], 80.0, places=1)
+        self.assertEqual(res["cpu"]["core_scope"], "all")
+        self.assertAlmostEqual(res["cpu"]["core"], 48.83, places=1)
+        self.assertAlmostEqual(res["cpu"]["soc"], 31.17, places=1)
+
+        # 2) Fallback without MSR on multi-core CPU: marks cpu0 and does not compute bogus SoC
+        mod._prev.update(pkg=None, core=None, msr_cores=None, msr_unit=None, t=None)
+        vals2 = {mod.RAPL_PKG: [2_000_000_000.0, 2_100_000_000.0],
+                 mod.RAPL_CORE: [1_000_000.0, 6_000_000.0]}
+        t_vals2 = iter([200.0, 201.0])
+        with patch.object(mod.time, "time", side_effect=lambda: next(t_vals2, 201.0)), \
+             patch.object(mod, "num", side_effect=lambda p: vals2[p].pop(0) if p in vals2 else None), \
+             patch.object(mod, "_read_amd_msr_cores", return_value=None), \
+             patch.object(mod, "_phys_core_cpus", return_value=list(range(16))), \
+             patch.object(mod, "hwmon", return_value=None), \
+             patch.object(mod, "ec_read", return_value=None), \
+             patch.object(mod, "rd", return_value=""):
+            mod.collect()
+            res2 = mod.collect()
+        self.assertEqual(res2["cpu"]["core_scope"], "cpu0")
+        self.assertAlmostEqual(res2["cpu"]["core"], 5.0, places=1)
+        self.assertIsNone(res2["cpu"]["soc"])
+
+
 if __name__ == "__main__":
     unittest.main()
