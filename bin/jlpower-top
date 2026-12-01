@@ -10,6 +10,7 @@ import glob
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -94,13 +95,68 @@ def ec_read(addr: int):
         return None
 
 
-_prev = {"pkg": None, "core": None, "t": None}
+_prev = {"pkg": None, "core": None, "msr_cores": None, "msr_unit": None, "t": None}
+_PHYS_CORES: list[int] | None = None
+_MSR_PROBED = False
+
+
+def _phys_core_cpus() -> list[int]:
+    """返回每个物理核对应的首个逻辑 CPU 编号（去重 SMT 兄弟核）。"""
+    global _PHYS_CORES
+    if _PHYS_CORES is not None:
+        return _PHYS_CORES
+    seen: set[str] = set()
+    cpus: list[int] = []
+    paths = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list")
+    paths.sort(key=lambda p: int(p.split("/")[5][3:]))
+    for p in paths:
+        sib = rd(p)
+        if sib and sib not in seen:
+            seen.add(sib)
+            cpus.append(int(p.split("/")[5][3:]))
+    _PHYS_CORES = cpus
+    return cpus
+
+
+def _rdmsr(cpu: int, reg: int) -> int:
+    with open(f"/dev/cpu/{cpu}/msr", "rb") as fh:
+        fh.seek(reg)
+        return struct.unpack("<Q", fh.read(8))[0]
+
+
+def _read_amd_msr_cores() -> tuple[float, dict[int, int]] | None:
+    """AMD Zen 下 /sys/class/powercap/intel-rapl:0:0 只统计 cpu0 单核，
+    通过 /dev/cpu/*/msr (0xC001029A) 累加全部物理核的真实功耗。
+    """
+    global _MSR_PROBED
+    if os.geteuid() != 0:
+        return None
+    if not os.path.exists("/dev/cpu/0/msr"):
+        if _MSR_PROBED:
+            return None
+        _MSR_PROBED = True
+        subprocess.run(["modprobe", "msr"], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not os.path.exists("/dev/cpu/0/msr"):
+            return None
+    cpus = _phys_core_cpus()
+    if not cpus:
+        return None
+    try:
+        unit_raw = _rdmsr(cpus[0], 0xC0010299)
+        e_unit = 0.5 ** ((unit_raw >> 8) & 0x1F)
+        samples = {c: _rdmsr(c, 0xC001029A) & 0xFFFFFFFF for c in cpus}
+        return e_unit, samples
+    except OSError:
+        return None
 
 
 def collect() -> dict:
     now = time.time()
     pkg, core = num(RAPL_PKG), num(RAPL_CORE)
-    cpu_w = core_w = None
+    msr = _read_amd_msr_cores()
+    cpu_w = core_w = soc_w = None
+    core_scope = "all"
     if _prev["t"] is not None:
         dt = now - _prev["t"]
         if dt > 0:
@@ -109,15 +165,33 @@ def collect() -> dict:
                 if dp < 0:
                     dp += RAPL_RANGE
                 cpu_w = round(dp / dt / 1e6, 2)
-            if _prev["core"] is not None and core is not None:
+            if msr is not None and _prev["msr_cores"] is not None:
+                e_unit, cur_cores = msr
+                prev_cores = _prev["msr_cores"]
+                total_j = sum(
+                    ((cur_cores[c] - prev_cores[c]) & 0xFFFFFFFF) * e_unit
+                    for c in cur_cores if c in prev_cores
+                )
+                core_w = round(total_j / dt, 2)
+                core_scope = "all"
+                if cpu_w is not None:
+                    soc_w = round(max(0.0, cpu_w - core_w), 2)
+            elif _prev["core"] is not None and core is not None:
                 dc = core - _prev["core"]
                 if dc < 0:
                     dc += RAPL_RANGE
                 core_w = round(dc / dt / 1e6, 2)
-    if pkg is not None or core is not None:
+                if len(_phys_core_cpus()) > 1:
+                    core_scope = "cpu0"
+                    soc_w = None
+                elif cpu_w is not None:
+                    soc_w = round(max(0.0, cpu_w - core_w), 2)
+    if pkg is not None or core is not None or msr is not None:
         _prev.update(
             pkg=pkg if pkg is not None else _prev["pkg"],
             core=core if core is not None else _prev["core"],
+            msr_cores=msr[1] if msr is not None else _prev["msr_cores"],
+            msr_unit=msr[0] if msr is not None else _prev["msr_unit"],
             t=now,
         )
 
@@ -339,8 +413,7 @@ def collect() -> dict:
         round((cpu_w or 0) + (dg.get("power") or 0) + (igpu or 0) + _platform_overhead(), 2)
         if cpu_w is not None else None)
 
-    return {"cpu": {"pkg": cpu_w, "core": core_w,
-                    "soc": round(cpu_w - core_w, 2) if cpu_w is not None and core_w is not None else None,
+    return {"cpu": {"pkg": cpu_w, "core": core_w, "soc": soc_w, "core_scope": core_scope,
                     "mhz": (num("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") or 0) / 1000,
                     "epp": rd("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
                     "boost": rd("/sys/devices/system/cpu/cpufreq/boost")},
@@ -503,9 +576,10 @@ def _sec_cpu(scr, y, x, w, s, hist) -> int:
     h_cpu = hist["cpu"]
     vals = [v for v in h_cpu if v is not None]
     span = f"  ▲{max(vals):.0f} ▼{min(vals):.0f}" if len(vals) > 1 else ""
+    core_lbl = "单核" if c.get("core_scope") == "cpu0" else "核心"
     _row(scr, y + 2, x, w,
          (2, spark(h_cpu), C_BAR),
-         (max(30, w - 44), f"核心 {f(c['core'],2,' W')}  SoC {f(c['soc'],2,' W')}{span}", C_LABEL))
+         (max(30, w - 44), f"{core_lbl} {f(c['core'],2,' W')}  SoC {f(c['soc'],2,' W')}{span}", C_LABEL))
     return 4
 
 
@@ -796,7 +870,8 @@ def main() -> int:
         c, dg, t, b, fan = s["cpu"], s["dgpu"], s["temps"], s["bat"], s["fan"]
         print(f"档位      {s['profile']}   EC {s['ec']['label']}   "
               f"显卡 {'独显直连' if s['mux']=='direct' else '混合'}")
-        print(f"CPU 封装  {f(c['pkg'],1,' W')}   核心 {f(c['core'],2,' W')}   "
+        core_lbl = "单核" if c.get("core_scope") == "cpu0" else "核心"
+        print(f"CPU 封装  {f(c['pkg'],1,' W')}   {core_lbl} {f(c['core'],2,' W')}   "
               f"SoC {f(c['soc'],2,' W')}")
         print(f"          {int(c['mhz'])} MHz   EPP {c['epp']}   boost "
               f"{'开' if c['boost']=='1' else '关'}")
