@@ -1,0 +1,33 @@
+# MangoHud configuration with jlpower live telemetry
+legacy_layout=false
+round_corners=8
+background_alpha=0.45
+font_size=20
+position=top-left
+toggle_hud=Shift_R+F12
+
+fps
+frametime
+frame_timing=1
+
+gpu_stats
+gpu_temp
+gpu_power
+gpu_core_clock
+gpu_mem_clock
+vram
+
+cpu_stats
+cpu_temp
+cpu_power
+cpu_mhz
+ram
+swap
+
+battery
+battery_watt
+
+custom_text=jlpower
+exec=cat /run/jlpower/hud_mode.txt
+custom_text=EC Fan
+exec=cat /run/jlpower/hud_fan.txt

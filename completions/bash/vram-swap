@@ -1,0 +1,16 @@
+# vram-swap —— 按需借用显存作二线 Swap（应急）（jlpower 自动生成）
+_vram_swap() {
+    local cur prev words cword
+    _init_completion || return
+    local subs="on off status"
+    local opts="--help"
+    if [[ $cword -le 1 ]]; then
+        COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
+        return
+    fi
+    case "${words[1]}" in
+        on) COMPREPLY=($(compgen -W "2 4 6 8 --force" -- "$cur")) ;;
+        *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
+    esac
+}
+complete -F _vram_swap vram-swap
