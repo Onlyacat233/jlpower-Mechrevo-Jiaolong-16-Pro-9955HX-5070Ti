@@ -1,5 +1,5 @@
 [Unit]
-Description=jlpower 独显根端口 pciehp 解绑守卫（修复独显直连 s2idle 唤醒卡死）
+Description=jlpower dGPU Root Port pciehp Unbind Guard (s2idle fix)
 Before=sleep.target
 
 [Service]
