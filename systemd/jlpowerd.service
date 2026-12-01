@@ -1,5 +1,5 @@
 [Unit]
-Description=jlpower 场景化功耗控制守护进程（MECHREVO 蛟龙16 Pro）
+Description=jlpower Power Profile Daemon (MECHREVO Jiaolong 16 Pro)
 Documentation=file:///usr/share/doc/jlpower/README.md
 After=dbus.socket systemd-modules-load.service local-fs.target
 Conflicts=tlp.service
