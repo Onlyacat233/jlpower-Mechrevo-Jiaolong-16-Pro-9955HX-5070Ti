@@ -24,7 +24,8 @@ from gi.repository import Gio, GLib  # noqa: E402
 from .core import Config, hardware_check, load_config, log, setup_logging, state_dir  # noqa: E402
 from .engine import Engine  # noqa: E402
 
-from .iface import BUS_NAME, IFACE, OBJ_PATH, XML  # noqa: E402
+from .iface import BUS_NAME, IFACE, OBJ_PATH, PPD_BUS_NAME, PPD_LEGACY_BUS_NAME, XML  # noqa: E402
+from .ppd import PowerProfilesBridge  # noqa: E402
 
 
 class Daemon:
@@ -48,6 +49,7 @@ class Daemon:
         self._thermal_prev_auto: bool = False
         self._hist_e: int | None = None
         self._hist_t: float = 0.0
+        self.ppd = PowerProfilesBridge(self)
 
     # ------------------------------------------------------------ bus ------
     def _publish(self, obj: dict[str, Any], signal: str = "ProfileChanged",
@@ -57,12 +59,24 @@ class Daemon:
         if self.conn is not None and not signal.startswith("__"):
             self.conn.emit_signal(None, OBJ_PATH, IFACE, signal,
                                   GLib.Variant("(s)", (json.dumps(obj, ensure_ascii=False),)))
+            if signal == "ProfileChanged":
+                self.ppd.notify_profile_changed()
         return json.dumps(obj, ensure_ascii=False)
 
     def _on_bus_acquired(self, conn: Gio.DBusConnection, name: str) -> None:
         self.conn = conn
         conn.register_object(OBJ_PATH, self.node.interfaces[0], self._on_method, None, None)
+        self.ppd.register(conn)
         log().info("D-Bus 已注册：%s %s", BUS_NAME, OBJ_PATH)
+
+    def apply_from_ppd(self, target_profile: str) -> dict[str, Any]:
+        self._thermal_prev_profile = None
+        self._thermal_prev_auto = False
+        self._cool_streak = 0
+        res = self.engine.apply(target_profile)
+        self._maybe_mux(res, trigger="manual")
+        self._publish(res, trigger="ppd")
+        return res
 
     def _on_name_lost(self, conn, name: str) -> None:
         log().error("拿不到总线名 %s，退出", name)
@@ -432,6 +446,15 @@ class Daemon:
             return 0   # 返回 0 避免 systemd 反复重启
         Gio.bus_own_name(Gio.BusType.SYSTEM, BUS_NAME, Gio.BusNameOwnerFlags.NONE,
                          self._on_bus_acquired, None, self._on_name_lost)
+        for ppd_name in (PPD_BUS_NAME, PPD_LEGACY_BUS_NAME):
+            Gio.bus_own_name(
+                Gio.BusType.SYSTEM,
+                ppd_name,
+                Gio.BusNameOwnerFlags.NONE,
+                None,
+                lambda _c, n: log().info("D-Bus 已注册 PowerProfiles 桥接：%s", n),
+                lambda _c, n: log().warning("未能占用 %s（忽略，不影响 jlpowerd）", n),
+            )
 
         # 启动时先等电源状态稳定，再决定套哪个档（开机瞬间 AC 可能还没就绪）
         try:
