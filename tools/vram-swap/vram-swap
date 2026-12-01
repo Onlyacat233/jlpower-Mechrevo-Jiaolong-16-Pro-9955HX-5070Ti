@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NBD_DEV="/dev/nbd0"
+PID_FILE="/run/vram-swap.pid"
+BIN="/usr/local/lib/vram-swap/vram-nbd"
+LOG_FILE="/run/vram-swap.log"
+SWAP_PRIO="50"
+
+usage() {
+    cat <<'EOF'
+用法:
+  sudo vram-swap on [SIZE_GB] [--force]   借用 SIZE_GB (默认 4, 范围 1-8) 显存作二线 Swap
+  sudo vram-swap off                      归还显存并关闭 vram-swap
+  vram-swap status                        查看当前状态与显存余量
+EOF
+}
+
+need_root() {
+    if [[ "$(id -u)" -ne 0 ]]; then
+        echo "错误: 请使用 sudo 运行此命令" >&2
+        exit 1
+    fi
+}
+
+ac_online() {
+    local p
+    for p in /sys/class/power_supply/AC*/online /sys/class/power_supply/ADP*/online; do
+        if [[ -r "$p" ]]; then
+            [[ "$(cat "$p")" == "1" ]] && return 0 || return 1
+        fi
+    done
+    return 0
+}
+
+free_vram_mib() {
+    nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' '
+}
+
+gpu_power_state() {
+    cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status 2>/dev/null || echo "unknown"
+}
+
+cmd_status() {
+    local active="inactive"
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$NBD_DEV"; then
+        active="active"
+    fi
+    echo "vram-swap: $active ($NBD_DEV)"
+    swapon --show 2>/dev/null | grep -E "NAME|$NBD_DEV" || true
+    echo "dGPU power_state: $(gpu_power_state)"
+    if [[ "$(gpu_power_state)" != "suspended" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+        echo "dGPU free VRAM: $(free_vram_mib) MiB"
+    fi
+}
+
+cmd_on() {
+    need_root
+    local size_gb="4"
+    local force=0
+    for arg in "$@"; do
+        case "$arg" in
+            --force) force=1 ;;
+            [1-8]) size_gb="$arg" ;;
+            *) echo "错误: 无效参数 '$arg' (SIZE_GB 仅支持 1-8)" >&2; exit 2 ;;
+        esac
+    done
+
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$NBD_DEV"; then
+        echo "vram-swap 已在运行中"
+        cmd_status
+        exit 0
+    fi
+
+    if [[ "$force" -eq 0 ]] && ! ac_online; then
+        echo "错误: 当前正在使用电池，为保护续航与睡眠已阻止开启（加 --force 可强制）" >&2
+        exit 1
+    fi
+
+    if [[ ! -x "$BIN" ]]; then
+        echo "错误: 缺少 $BIN" >&2
+        exit 1
+    fi
+
+    if ! modprobe nbd max_part=0 2>/dev/null; then
+        echo "错误: 当前内核 ($(uname -r)) 无法加载 nbd 模块；如刚升级内核，请重启进入新内核后再试。" >&2
+        exit 1
+    fi
+    if [[ ! -b "$NBD_DEV" ]]; then
+        echo "错误: $NBD_DEV 不存在" >&2
+        exit 1
+    fi
+
+    local free_mib req_mib need_mib
+    free_mib="$(free_vram_mib || true)"
+    if [[ -z "$free_mib" ]]; then
+        echo "错误: 无法读取独显剩余显存" >&2
+        exit 1
+    fi
+    req_mib=$((size_gb * 1024))
+    need_mib=$((req_mib + 2048))
+    if [[ "$free_mib" -lt "$need_mib" ]]; then
+        echo "错误: 剩余显存 ${free_mib} MiB 不足（需要 >= ${need_mib} MiB，含 2 GiB 安全余量）" >&2
+        exit 1
+    fi
+
+    nohup "$BIN" "$NBD_DEV" "$req_mib" >"$LOG_FILE" 2>&1 &
+    local pid=$!
+    echo "$pid" >"$PID_FILE"
+
+    local ok=0 i
+    for i in $(seq 1 30); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "错误: vram-nbd 启动失败，日志如下:" >&2
+            cat "$LOG_FILE" >&2 || true
+            rm -f "$PID_FILE"
+            exit 1
+        fi
+        if [[ "$(cat /sys/block/nbd0/size 2>/dev/null || echo 0)" -gt 0 ]]; then
+            ok=1
+            break
+        fi
+        sleep 0.2
+    done
+
+    if [[ "$ok" -ne 1 ]]; then
+        echo "错误: 等待 $NBD_DEV 就绪超时" >&2
+        kill "$pid" 2>/dev/null || true
+        rm -f "$PID_FILE"
+        exit 1
+    fi
+
+    mkswap -L vram-swap "$NBD_DEV" >/dev/null
+    swapon -p "$SWAP_PRIO" "$NBD_DEV"
+    echo "已开启 vram-swap: ${size_gb} GiB ($NBD_DEV, priority=$SWAP_PRIO)"
+    cmd_status
+}
+
+cmd_off() {
+    need_root
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$NBD_DEV"; then
+        swapoff "$NBD_DEV"
+    fi
+    if [[ -f "$PID_FILE" ]]; then
+        local pid
+        pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            for _ in $(seq 1 25); do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.2
+            done
+        fi
+        rm -f "$PID_FILE"
+    fi
+    echo "已关闭 vram-swap 并释放显存"
+    cmd_status
+}
+
+case "${1:-status}" in
+    on) shift; cmd_on "$@" ;;
+    off) cmd_off ;;
+    status) cmd_status ;;
+    -h|--help|help) usage ;;
+    *) usage; exit 2 ;;
+esac
