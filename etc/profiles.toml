@@ -29,9 +29,10 @@ cpu_max_mhz   = 0
 cpu_ppt       = { stapm = 55, fast = 70, slow = 65, tctl = 88 }
 dgpu_powerd   = true
 ctgp_offset   = 0
-dgpu_core_offset = 300
+dgpu_core_offset = 350
+dgpu_core_max    = 3150
 dgpu_mem_offset  = 1500
-# 不设 dgpu_mem_min（-lmc 14001,17000 在 Blackwell 620.x 下会触发 ~112W SwPowerCap 限功回归，不锁反而满血 135-140W 且显存仍跑 14751MHz）
+# 实测 +1500MHz(14751) 为 GDDR7 带宽/算力甜点(+1750/+2000 因 ECC 重传反降 ~3.5%)；+350 配合 core≤3150 兼顾峰值与轻载防冲顶；不设 dgpu_mem_min 避免 -lmc 限功回归
 mux           = "direct"
 cpu_co        = -20   # 双 CCD 保守值：-35 在双 CCD 轻载/PPT 骤降瞬态下曾触发 CPU 8 位翻转 Oops
 refresh_hz    = 300
