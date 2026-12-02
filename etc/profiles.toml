@@ -25,7 +25,8 @@ cpu_epp       = "performance"
 cpu_epp_floor = true
 cpu_boost     = 1
 cpu_max_mhz   = 0
-cpu_ppt       = { stapm = 125, fast = 145, slow = 135, tctl = 94 }
+# 游戏档放宽 GPU 预算：55W STAPM 已足够喂满游戏线程并保 5.4GHz 轻载加速，避免 75W+ CPU 抢占 Dynamic Boost 与热余量
+cpu_ppt       = { stapm = 55, fast = 70, slow = 65, tctl = 88 }
 dgpu_powerd   = true
 ctgp_offset   = 0
 dgpu_core_offset = 300
