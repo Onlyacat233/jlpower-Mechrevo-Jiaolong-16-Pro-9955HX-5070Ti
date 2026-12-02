@@ -31,7 +31,7 @@ dgpu_powerd   = true
 ctgp_offset   = 0
 dgpu_core_offset = 300
 dgpu_mem_offset  = 1500
-dgpu_mem_min     = 14001
+# 不设 dgpu_mem_min（-lmc 14001,17000 在 Blackwell 620.x 下会触发 ~112W SwPowerCap 限功回归，不锁反而满血 135-140W 且显存仍跑 14751MHz）
 mux           = "direct"
 cpu_co        = -20   # 双 CCD 保守值：-35 在双 CCD 轻载/PPT 骤降瞬态下曾触发 CPU 8 位翻转 Oops
 refresh_hz    = 300
