@@ -814,11 +814,12 @@ class TestLinuxFixIntegration(unittest.TestCase):
                      patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")), \
                      patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
                      patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
+                     patch.object(eng, "_lock_gpu", return_value=Step("L", True, "ok")), \
                      patch.object(eng, "_unlock_gpu", return_value=Step("U", True, "ok")), \
                      patch.object(eng.detect, "mux_actual", return_value="direct"):
                     eng.apply("game")
                     eng.apply("office")
-                self.assertEqual(m_off.call_args_list[0].args, (300, 1500))
+                self.assertEqual(m_off.call_args_list[0].args, (350, 1500))
                 self.assertEqual(m_off.call_args_list[1].args, (0, 0))
 
         # _lock_gpu(None, None, mem_min=14001) runs -rgc and -lmc 14001,17000
