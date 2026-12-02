@@ -52,7 +52,7 @@ jlpower list            # 看所有档位
 1. 命令行：上面的 `jlpower`
 2. 全局快捷键：`Meta+Shift+F1..F6` 对应六个档位，`F7` = 自动
    （系统设置 → 键盘 → 快捷键 里搜 `jlpower` 可改键）
-3. KDE 托盘：装完自动启动，右键菜单选档 / 切显卡模式
+3. KDE 托盘 + 电池面板原生桥接：装完自动启动托盘，`jlpowerd` 同时托管 `org.freedesktop.UPower.PowerProfiles` / `net.hadess.PowerProfiles`，可在 KDE 电池面板直接切档（不需安装 `power-profiles-daemon`）
 
 热键走的是 `KWin 脚本 → jlpower-user（会话总线）→ jlpowerd（系统总线）` 这条链。
 `jlpower-user` 由自启动拉起；如果热键按了没反应，先查它：
@@ -165,17 +165,19 @@ jlpower mux diff        # 确认差异位置没变
 | 路径 | 内容 |
 |---|---|
 | `/etc/jlpower/jlpower.toml` | 主配置（EV/AC 设备、EC 方法路径、寄存器地址） |
-| `/etc/jlpower/profiles.toml` | 六个档位定义 |
-| `/var/lib/jlpower/` | MUX 备份、调优结果、状态 |
+| `/etc/jlpower/profiles.toml` | 六个档位定义（含插电轻量 `ksm` 与双 CCD 保守 `cpu_co = -20`） |
+| `/var/lib/jlpower/` | MUX 快照、备份、调优结果、状态 |
 | `/run/jlpower/state.json` | 运行时状态 |
+| `/run/jlpower/hud_mode.txt`、`hud_fan.txt` | 供 MangoHud 读取的纯 ASCII 实时遥测（见 `etc/MangoHud.conf.example`） |
 | `/var/log/jlpower/jlpower.log` | 日志 |
 | `~/.local/state/jlpower/tray.log` | 托盘日志（超 1 MiB 自动轮转为 `tray.log.1`） |
 | `journalctl -u jlpowerd -f` | 服务日志 |
 
 卸载：`sudo ./install.sh --uninstall`（保留 `/etc/jlpower`）。
-- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`（36 项）。
+- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`（42 项）。
 - 独显根端口 `pciehp` 睡眠守卫：`jlpower-pciehp --scan / --status / --unbind`（由 `jlpower-pciehp.service` 在开机和睡前自动解绑）。
 - 可选 ACPI/SSDT 补丁工具：`sudo jlpower-acpi-patch status / build / install / rollback`（修补 `CPMACPV4` 声卡唤醒门控与 `UPEPRPL` `RTAC` 缺省保护）。
+- 按需应急显存 Swap：`tools/vram-swap/`（已装至 `/usr/local/bin/vram-swap`，仅建议插电跑超大工程时手动 `sudo vram-swap on [1-8]`）。
 
 ## 一键安装 / 一键恢复原样
 
