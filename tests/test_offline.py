@@ -1066,6 +1066,40 @@ class TestTopPower(unittest.TestCase):
         self.assertAlmostEqual(res2["cpu"]["core"], 5.0, places=1)
         self.assertIsNone(res2["cpu"]["soc"])
 
+    def test_daemon_gpu_guard_recovers_zeroed_offsets(self) -> None:
+        from jlpower.backends import GpuBackend
+        from jlpower.daemon import Daemon
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                d = Daemon(str(ROOT / "etc"))
+                d.engine.state.profile = "game"
+                with patch.object(GpuBackend, "power_state", return_value="D0"), \
+                     patch.object(d.engine.gpu, "get_clock_offsets", return_value=(0, 0)), \
+                     patch.object(d.engine.gpu, "set_clock_offsets",
+                                  return_value=Step("GPU", True, "ok")) as m_set:
+                    self.assertTrue(d._poll_gpu_guard())
+                    m_set.assert_called_once_with(350, 1500)
+
+                # Non-zero manual OC should not be overwritten
+                with patch.object(GpuBackend, "power_state", return_value="D0"), \
+                     patch.object(d.engine.gpu, "get_clock_offsets", return_value=(300, 1500)), \
+                     patch.object(d.engine.gpu, "set_clock_offsets") as m_set2:
+                    self.assertTrue(d._poll_gpu_guard())
+                    m_set2.assert_not_called()
+
+                # Sleeping dGPU (D3cold) must not be touched
+                with patch.object(GpuBackend, "power_state", return_value="D3cold"), \
+                     patch.object(d.engine.gpu, "get_clock_offsets") as m_get, \
+                     patch.object(d.engine.gpu, "set_clock_offsets") as m_set3:
+                    self.assertIsNone(GpuBackend.get_clock_offsets())
+                    self.assertTrue(d._poll_gpu_guard())
+                    m_get.assert_not_called()
+                    m_set3.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
