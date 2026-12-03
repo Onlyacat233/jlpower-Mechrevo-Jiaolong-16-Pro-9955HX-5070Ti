@@ -21,6 +21,7 @@ gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
+from .backends import GpuBackend  # noqa: E402
 from .core import Config, hardware_check, load_config, log, run_dir, setup_logging, state_dir  # noqa: E402
 from .engine import Engine  # noqa: E402
 
@@ -43,6 +44,7 @@ class Daemon:
         self._ac_streak = 0
         self._last_ec_mode: int | None = None
         self._last_epp_err: str = ""
+        self._last_gpu_err: str = ""
         self._hot_streak = 0
         self._cool_streak = 0
         self._thermal_prev_profile: str | None = None
@@ -327,6 +329,37 @@ class Daemon:
             self._write_hud()
         return True
 
+    def _poll_gpu_guard(self) -> bool:
+        """若当前档位设置了非零 GPU 频率偏移但外部将其清零，则自动恢复。"""
+        try:
+            pname = self.engine.state.profile or ""
+            prof = self.engine.cfg.profiles.get(pname)
+            if not prof:
+                return True
+            want_core = int(prof.get("dgpu_core_offset", 0) or 0)
+            want_mem = int(prof.get("dgpu_mem_offset", 0) or 0)
+            if (want_core, want_mem) == (0, 0):
+                self._last_gpu_err = ""
+                return True
+            if GpuBackend.power_state() != "D0":
+                return True
+            cur = self.engine.gpu.get_clock_offsets()
+            if cur is None or cur != (0, 0):
+                self._last_gpu_err = ""
+                return True
+            step = self.engine.gpu.set_clock_offsets(want_core, want_mem)
+            if step.ok:
+                self._last_gpu_err = ""
+                log().info("档位 %s：检测到 GPU 偏移被外部清零，已自动恢复 %s", pname, step.detail)
+            else:
+                err_key = f"{pname}:{step.detail}"
+                if err_key != self._last_gpu_err:
+                    self._last_gpu_err = err_key
+                    log().warning("档位 %s：恢复 GPU 偏移失败 %s", pname, step.detail)
+        except Exception:  # noqa: BLE001
+            log().exception("GPU 偏移守卫异常")
+        return True
+
     def _poll_thermal(self) -> bool:
         """温度看门狗：持续超阈值自动降档，降温后自动恢复原档位。"""
         try:
@@ -523,6 +556,7 @@ class Daemon:
         interval = int(self.cfg.get("general.poll_ms", 3000))
         GLib.timeout_add(interval, self._poll_ac)
         GLib.timeout_add(interval, self._poll_ec_sync)
+        GLib.timeout_add(interval, self._poll_gpu_guard)
         GLib.timeout_add(interval, self._poll_thermal)
         GLib.timeout_add_seconds(60, self._poll_history)
 
