@@ -1066,6 +1066,73 @@ class TestTopPower(unittest.TestCase):
         self.assertAlmostEqual(res2["cpu"]["core"], 5.0, places=1)
         self.assertIsNone(res2["cpu"]["soc"])
 
+    def test_top_hud_ec_and_nvml_d3cold_backoff(self) -> None:
+        mod = self._load_top_mod()
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            (run_dir / "hud_mode.txt").write_text("battery [Office] KSM:off\n")
+            (run_dir / "hud_fan.txt").write_text("CPU 1533 / GPU 1315 RPM\n")
+            with patch.object(mod, "RUN_DIR", str(run_dir)):
+                ec_lbl, fan = mod._read_hud_ec(max_age=10.0)
+            self.assertEqual(ec_lbl, "办公")
+            self.assertEqual(fan["rpm"], 1533)
+            self.assertEqual(fan["rpm_gpu"], 1315)
+
+        reader = mod._NvmlReader()
+        fake_idle = {"power": 6.0, "util": 0.0, "enc": 0.0, "dec": 0.0}
+        with patch.object(reader, "_ensure_handle", return_value=True), \
+             patch.object(reader, "_query_nvml", return_value=fake_idle) as m_q, \
+             patch.object(reader, "shutdown", wraps=reader.shutdown) as m_sd:
+            # 1) D3cold 绝不触发 NVML 查询
+            with patch.object(mod, "rd", return_value="D3cold"):
+                d_sleep = reader.read("hybrid", continuous=True)
+            self.assertEqual(d_sleep, {"throttle": "D3cold"})
+            m_q.assert_not_called()
+
+            # 2) hybrid 下连续两次空闲 -> shutdown + 进入 10s 退避窗
+            t_mono = iter([10.0, 11.0, 12.0])
+            with patch.object(mod, "rd", return_value="D0"), \
+                 patch.object(mod.time, "monotonic", side_effect=lambda: next(t_mono)):
+                reader.read("hybrid", continuous=True)
+                reader.read("hybrid", continuous=True)
+                self.assertEqual(m_q.call_count, 2)
+                self.assertGreaterEqual(m_sd.call_count, 2)
+                reader.read("hybrid", continuous=True)
+                # 第 3 次处于退避窗内，直接返回缓存，不再打扰 NVML
+                self.assertEqual(m_q.call_count, 2)
+
+    def test_top_continuous_reuses_msr_and_slow_cache(self) -> None:
+        mod = self._load_top_mod()
+        mod._prev.update(pkg=None, core=None, msr_cores=None, msr_unit=None,
+                         msr_t=None, core_w=None, soc_w=None, t=None)
+        mod._SLOW_CACHE.clear()
+        mod._SLOW_CACHE.update({"t": -1.0, "ec_t": -1.0})
+        e_unit = 0.5 ** 16
+        c0 = {i: 1000 for i in range(8)}
+        c1 = {i: 101000 for i in range(8)}
+        msr_seq = iter([(e_unit, c0), (e_unit, c1)])
+        vals = {mod.RAPL_PKG: [1_000_000_000.0, 1_040_000_000.0, 1_080_000_000.0],
+                mod.RAPL_CORE: [0.0, 0.0, 0.0]}
+        t_vals = iter([100.0, 101.0, 102.0])
+        with patch.object(mod.time, "time", side_effect=lambda: next(t_vals, 102.0)), \
+             patch.object(mod, "num", side_effect=lambda p: vals[p].pop(0) if p in vals else None), \
+             patch.object(mod, "_read_amd_msr_cores", side_effect=lambda: next(msr_seq)) as m_msr, \
+             patch.object(mod, "_phys_core_cpus", return_value=list(range(8))), \
+             patch.object(mod, "hwmon", return_value=None), \
+             patch.object(mod, "_read_hud_ec", return_value=("办公", {"level": None, "level_gpu": None, "rpm": 1400, "rpm_gpu": 1200})), \
+             patch.object(mod, "ec_read") as m_ec, \
+             patch.object(mod._NVML, "read", return_value={"throttle": "D3cold"}), \
+             patch.object(mod, "rd", return_value=""):
+            mod.collect(continuous=True, include_msr=True, include_slow=True, include_ec_levels=False)
+            r1 = mod.collect(continuous=True, include_msr=True, include_slow=False, include_ec_levels=False)
+            r2 = mod.collect(continuous=True, include_msr=False, include_slow=False, include_ec_levels=False)
+        self.assertEqual(m_msr.call_count, 2)
+        m_ec.assert_not_called()
+        self.assertEqual(r2["ec"]["label"], "办公")
+        self.assertEqual(r2["fan"]["rpm"], 1400)
+        self.assertAlmostEqual(r2["cpu"]["pkg"], 40.0, places=1)
+        self.assertEqual(r2["cpu"]["core"], r1["cpu"]["core"])
+
     def test_daemon_gpu_guard_recovers_zeroed_offsets(self) -> None:
         from jlpower.backends import GpuBackend
         from jlpower.daemon import Daemon
