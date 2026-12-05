@@ -2,3 +2,5 @@ __pycache__/
 *.py[cod]
 dsdt.dat
 logs/*.log
+awa/
+rtx5070ti_linux_power_unlock_handoff.md
