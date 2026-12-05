@@ -174,7 +174,7 @@ jlpower mux diff        # 确认差异位置没变
 | `journalctl -u jlpowerd -f` | 服务日志 |
 
 卸载：`sudo ./install.sh --uninstall`（保留 `/etc/jlpower`）。
-- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`（42 项）。
+- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`（45 项）。
 - 独显根端口 `pciehp` 睡眠守卫：`jlpower-pciehp --scan / --status / --unbind`（由 `jlpower-pciehp.service` 在开机和睡前自动解绑）。
 - 可选 ACPI/SSDT 补丁工具：`sudo jlpower-acpi-patch status / build / install / rollback`（修补 `CPMACPV4` 声卡唤醒门控与 `UPEPRPL` `RTAC` 缺省保护）。
 - 按需应急显存 Swap：`tools/vram-swap/`（已装至 `/usr/local/bin/vram-swap`，仅建议插电跑超大工程时手动 `sudo vram-swap on [1-8]`）。
