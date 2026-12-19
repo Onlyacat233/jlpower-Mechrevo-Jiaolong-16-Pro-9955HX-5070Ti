@@ -41,7 +41,7 @@ GUI 部分**不需要额外包**：用的是系统的 python-gobject + AyatanaAp
 
 ```bash
 jlpower status          # 当前档位 / 电源 / 显卡模式 / 温度 / 风扇
-jlpower game            # 切游戏档（ai / office / battery / silent / present 同理）
+jlpower game            # 切游戏档（ai / office / battery / silent / present / dorm / dorm_game / unlimited 同理）
 jlpower auto            # 按插拔电自动选档
 jlpower restore         # 全部回到出厂默认（不动显卡模式）
 jlpower list            # 看所有档位
@@ -67,12 +67,15 @@ gdbus call --session --dest org.jlpower.User --object-path /org/jlpower/User \
 
 | 档位 | 键 | EC 模式 | CPU | dGPU | MUX |
 |---|---|---|---|---|---|
-| `game` 游戏/重载 | F1 | 狂暴 | EPP=performance，boost 开，不限频 | Dynamic Boost 开 | 独显直连 |
-| `ai` AI/渲染 | F2 | 狂暴 | EPP=balance_performance，PPT 45/55/50W | Boost 开，cTGP+10，V/F +350/+1500（上限 3050MHz） | 独显直连（混合插电可锁频） |
+| `game` 游戏/重载 | F1 | 狂暴 | EPP=performance，boost 开，不限频 | Dynamic Boost 开，V/F +300/+1500（上限 3150MHz） | 独显直连 |
+| `ai` AI/渲染 | F2 | 狂暴 | EPP=balance_performance，PPT 45/55/50W | Boost 开，cTGP+10，V/F 逐点 +330~+375/+1500（上限 3050MHz） | 独显直连（混合插电可锁频） |
 | `office` 插电办公 | F3 | 均衡 | EPP=balance_performance，boost 开 | Boost 开 | 混合 |
 | `present` 会议/演示 | F4 | 均衡 | EPP=balance_power，限 3.0GHz | Boost 开 | 不动 |
 | `silent` 夜深静音 | F5 | 办公+静音 | EPP=power，boost 关，限 2.4GHz，PPT 25W | Boost 关 | 混合 |
 | `battery` 拔电续航 | F6 | 办公+静音 | EPP=power，boost 关，限 3.2GHz，PPT 35W | Boost 关 | 混合 |
+| `dorm` 宿舍日常 | — | 办公 | EPP=balance_power，限 3.8GHz，PPT 25W | Boost 关，锁 1200/810MHz | 不动 |
+| `dorm_game` 宿舍游戏 | — | 均衡 | EPP=balance_performance，限 4.2GHz，PPT 32W | Boost 关，锁 ≤1950MHz | 不动 |
+| `unlimited` 极限解锁 | — | 狂暴 | EPP=performance，不限频，PPT 160/180W | Dynamic Boost 开，cTGP+60，+300/+1500 | 不动 |
 
 改档位参数：编 `/etc/jlpower/profiles.toml`，然后 `jlpower reload`。
 
@@ -116,7 +119,7 @@ sudo jlpower-tune report              # 结果表
 **支持快照 diff 标定**（当前默认 `verified = false`）。原理不是"改某个字节"，而是用 BIOS 自己产生的两种模式快照做模板，
 切换时**只改两份快照之间已知会变的那几个字节**，其余字节一个都不碰。
 
-> 混合模式现已可用：配合 `linux-lts 6.18`、`UPEPRPL` SSDT 补丁、`jlpower-pciehp` 与 `80-nvidia-pm.rules`，拔电可实现 dGPU `D3cold`（0 W）+ 核显 `low` + ASPM `powersave`（整机 ~20 W，约 3.5 小时续航）。注意外接 DP/HDMI 仍物理接在独显上。
+> 混合模式现已可用：主线 `linux 7.3.7` + `nvidia-open 620.85.02` 已修复上游 #1507/#1535 回归（同时保留 `arch-linux-lts.efi` 兜底）；配合 `UPEPRPL` SSDT 补丁、`jlpower-pciehp` 与 `80-nvidia-pm.rules`，拔电可实现 dGPU `D3cold`（0 W）+ 核显 `low` + ASPM `powersave`（整机 ~20 W，约 3.5 小时续航）。注意外接 DP/HDMI 仍物理接在独显上。
 
 在 `N.1.15MRO19` 实测 direct 与 hybrid 只差 2 个字节：
 
@@ -152,11 +155,11 @@ jlpower mux diff        # 确认差异位置没变
 ## 已知限制
 
 1. **MUX 必须重启**，没有热切换。
-2. **dGPU `D3cold` 在 `linux-lts` 上已实测打通，主线 `7.3` 待上游修复**：混合模式下在 `linux-lts 6.18.65` + `nvidia-open-lts 620.73.04-2` + `UPEPRPL` 补丁下已稳定进入 `D3cold`（0 W），`battery`/`silent` 档位会同时把核显 DPM 设为 `low`、PCIe ASPM 设为 `powersave`（并在 `50-jlpower-resume.sh` 睡前切回 `performance` 保 `s2idle`）。主线 `linux 7.3.6` 受 NVIDIA `open-gpu-kernel-modules` Issue #1507/#1535 回归影响暂报 `Not supported`，已保留 `arch-linux.efi` 供上游修复后随时切回。
+2. **dGPU `D3cold` 已在主线 `linux 7.3.7` 恢复打通**：上游 `NVIDIA/open-gpu-kernel-modules` Issue #1507/#1535（`kthread` `nullfs` 回归）已于 `620.85.02` 修复（`Runtime D3 status: Enabled (fine-grained)`），已切回主线 `arch-linux.efi` 并保留 `arch-linux-lts.efi` 作为兜底；`battery`/`silent` 档位会同时把核显 DPM 设为 `low`、PCIe ASPM 设为 `powersave`（并在 `50-jlpower-resume.sh` 睡前切回 `performance` 保 `s2idle`）。
 3. **`ryzenadj -i` 读不到功耗**：Fire Range 的 PM table 版本（`0x00621202`）未被驱动识别，
    写入可能有效但读不回来 —— 所以判据全部靠"行为"而不是"读数"。
 4. **EC 通道依赖 `acpi_call`**：内核升级后要重新 `modprobe acpi_call`（DKMS 包会处理）。
-5. **风扇曲线不可写**：EC 只接受"性能档"这种粗粒度切换。驱动作者明确不暴露手动 PWM。
+5. **风扇曲线控制方式**：已通过 `0x0751 bit6` 门控 + Uniwill WMI（`\_SB.AMW0.WMBC` 写 `0x1804`/`0x1809`，`0–200` 刻度，`1` 代表停转）实现连续软件温控曲线（`jlpower fan curve [quiet|balanced|cool|JSON]`）与双风扇独立 PWM 设定，全程不置位 `0x0741 bit0`，按机身物理性能键即刻交还 EC 自动控制；上游 `uniwill-laptop` 因加载即置位 `0x0741 bit0` 屏蔽物理键仍明确不加载。
 
 ---
 
@@ -174,7 +177,8 @@ jlpower mux diff        # 确认差异位置没变
 | `journalctl -u jlpowerd -f` | 服务日志 |
 
 卸载：`sudo ./install.sh --uninstall`（保留 `/etc/jlpower`）。
-- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`（45 项）。
+- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v`（58 项）。
+- NVIDIA V/F 曲线工具：`jlpower-vf dump / preview / apply / reset`（支持分段/逐点 `knots` 与 `point_deltas`，`D3cold` 下自动跳过）。
 - 独显根端口 `pciehp` 睡眠守卫：`jlpower-pciehp --scan / --status / --unbind`（由 `jlpower-pciehp.service` 在开机和睡前自动解绑）。
 - 可选 ACPI/SSDT 补丁工具：`sudo jlpower-acpi-patch status / build / install / rollback`（修补 `CPMACPV4` 声卡唤醒门控与 `UPEPRPL` `RTAC` 缺省保护）。
 - 按需应急显存 Swap：`tools/vram-swap/`（已装至 `/usr/local/bin/vram-swap`，仅建议插电跑超大工程时手动 `sudo vram-swap on [1-8]`）。
