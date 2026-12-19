@@ -1,0 +1,9 @@
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+test/test_proto
+test/test_control
+test/node_sim
+*.swp

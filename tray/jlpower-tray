@@ -45,6 +45,9 @@ PROFILES = [
     ("ai", "AI / 渲染", "dGPU 吃满，CPU 让电"),
     ("office", "插电办公", "写入 / 编译，收敛功耗"),
     ("present", "会议 / 演示", "低噪、稳定、不降频"),
+    ("dorm", "宿舍日常", "700W限电防跳闸，整机≤85W"),
+    ("dorm_game", "宿舍游戏", "700W限电开黑，整机≤145W"),
+    ("unlimited", "极限解锁", "无功耗/频率限制，测解热上限"),
     ("silent", "夜深静音", "风扇最低，温度优先"),
     ("battery", "拔电续航", "60Hz + 限功耗 + 锁显存"),
 ]
@@ -93,6 +96,10 @@ class Tray:
         self.head = Gtk.MenuItem(label="jlpower")
         self.head.set_sensitive(False)
         self.menu.append(self.head)
+
+        self.fan_head = Gtk.MenuItem(label="风扇：—")
+        self.fan_head.set_sensitive(False)
+        self.menu.append(self.fan_head)
 
         for name, label, desc in PROFILES:
             it = Gtk.MenuItem(label=label)
@@ -144,6 +151,13 @@ class Tray:
         ecm = (st.get("ec") or {}).get("mode") or {}
         ecm_txt = f"  ·  EC {ecm.get('label')}" if ecm.get("label") else ""
         self.head.set_label(f"当前：{label}  ·  {src} {bat}%{ecm_txt}")
+        if hasattr(self, "fan_head"):
+            fans = st.get("fans") or {}
+            fc = fans.get("cpu")
+            fg = fans.get("gpu")
+            self.fan_head.set_label(
+                f"风扇：CPU {fc if fc is not None else '—'} / GPU {fg if fg is not None else '—'} RPM"
+            )
 
         for name, plabel, _d in PROFILES:
             mark = "● " if name == cur else "   "

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import glob
 import shutil
 import subprocess
@@ -9,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .backends import CpuBackend, Detect, ECBackend, GpuBackend, MuxBackend
+from .backends import CpuBackend, Detect, ECBackend, GpuBackend, KbdBackend, MuxBackend
 from .core import Config, State, Step, log, read_text, write_text
 
 EPP_RANK = {"power": 0, "balance_power": 1, "balance_performance": 2, "performance": 3}
@@ -64,7 +65,10 @@ class Engine:
             do(f"EC.quiet={int(prof['ec_quiet'])}",
                lambda: self.ec.set_quiet_boost(int(prof["ec_quiet"])))
 
-        # 2) CPU：EPP / boost / 频率上限 / PPT / CO
+        # 2) CPU：核心上线 / EPP / boost / 频率上限 / PPT / CO
+        online_cores = int(prof.get("cpu_online_cores", 0))
+        do(f"CPU.cores={online_cores or 'all'}",
+           lambda: self.cpu.set_online_cores(online_cores))
         if "cpu_epp" in prof:
             ec_val = None
             if self.cfg.get("ec.sync_cpu_with_key", True) and self.ec.available:
@@ -92,27 +96,81 @@ class Engine:
         elif self.state.ppt_modified:
             do("CPU.ppt", self._reset_ppt)
         if "cpu_co" in prof:
-            do(f"CPU.co={prof['cpu_co']}", lambda: self.cpu.apply_co(int(prof["cpu_co"])))
+            co = prof["cpu_co"]
+            do(f"CPU.co={co}", lambda: self.cpu.apply_co(co))
+        if "cpu_curve_shaper" in prof:
+            cs = prof["cpu_curve_shaper"]
+            do("CPU.curve_shaper", lambda: self.cpu.apply_curve_shaper(cs))
 
-        # 3) GPU：Dynamic Boost / cTGP / V/F 频率偏移
+        # 3) GPU：Dynamic Boost / cTGP / V/F 频率偏移与逐点曲线
         if "dgpu_powerd" in prof:
             do(f"GPU.powerd={bool(prof['dgpu_powerd'])}",
                lambda: self.gpu.set_powerd(bool(prof["dgpu_powerd"])))
         if "ctgp_offset" in prof:
             do(f"GPU.ctgp={prof['ctgp_offset']}",
                lambda: self.gpu.set_ctgp(int(prof["ctgp_offset"])))
+
+        current = self.detect.mux_actual()
+        ac_on = self.detect.ac_online()
         core_off = int(prof.get("dgpu_core_offset") or 0)
         mem_off = int(prof.get("dgpu_mem_offset") or 0)
-        do(f"GPU.偏移({core_off:+d}/{mem_off:+d}MHz)",
-           lambda: self.gpu.set_clock_offsets(core_off, mem_off))
+        core_max = prof.get("dgpu_core_max")
+        mem_max = prof.get("dgpu_mem_max")
+        mem_min = prof.get("dgpu_mem_min")
+        vf_cfg = prof.get("dgpu_vf")
+        use_vf_curve = isinstance(vf_cfg, dict) and bool(vf_cfg)
+        hybrid_gpu_allowed = (current != "hybrid") or (
+            bool(prof.get("dgpu_lock_in_hybrid")) and ac_on is not False
+        )
 
-        # 3.2) iGPU DPM、PCIe ASPM 与 VM 脏页回写策略
+        # 显存偏移前置且与逐点曲线模式下 NVML 核心偏置互斥归零，避免互相覆盖或叠加
+        nvml_core_off = 0 if use_vf_curve else core_off
+        do(f"GPU.偏移({nvml_core_off:+d}/{mem_off:+d}MHz)",
+           lambda: self.gpu.set_clock_offsets(nvml_core_off, mem_off))
+
+        # 3.1) 逐点 V/F 曲线与 3.2) iGPU/PCIe/VM 调优前先确认过渡护栏
+        guard_locked_cap = None
+        if use_vf_curve:
+            if not hybrid_gpu_allowed:
+                steps.append(Step("GPU.VF曲线", True,
+                                  "混合模式下交由 RTD3/D3cold 休眠，跳过 NVAPI V/F", skipped=True))
+            else:
+                guard_cap = vf_cfg.get("cap_mhz", core_max)
+                if guard_cap:
+                    guard_locked_cap = int(guard_cap)
+                    do(f"GPU.过渡锁顶 core≤{guard_locked_cap}",
+                       lambda: self._lock_gpu(guard_locked_cap, None, None))
+
+                def _do_vf() -> Step:
+                    st = self.gpu.apply_vf_curve(vf_cfg, cap_mhz=core_max)
+                    if st.ok and not st.skipped:
+                        self.state.vf_modified = True
+                    elif st.skipped and "libnvidia-api" in st.detail and core_off:
+                        fb = self.gpu.set_clock_offsets(core_off, mem_off)
+                        return Step(st.name, fb.ok, f"{st.detail}；已回退 NVML 偏移: {fb.detail}",
+                                    skipped=fb.skipped)
+                    return st
+                do("GPU.VF曲线", _do_vf)
+        elif self.state.vf_modified:
+            def _reset_vf() -> Step:
+                st = self.gpu.apply_vf_curve(None, reset=True)
+                if st.ok and not st.skipped:
+                    self.state.vf_modified = False
+                return st
+            do("GPU.VF清零", _reset_vf)
+
+        # 3.2) iGPU DPM、面板 ABM 省电、PCIe ASPM 与 VM 脏页回写策略
         if "igpu_dpm" in prof:
             do(f"iGPU.dpm={prof['igpu_dpm']}",
                lambda: self._set_igpu_dpm(str(prof["igpu_dpm"])))
+        pps = int(prof.get("panel_power_savings", 0))
+        do(f"iGPU.abm={pps}", lambda: self._set_panel_power_savings(pps))
         if "pcie_aspm" in prof:
             do(f"PCIe.aspm={prof['pcie_aspm']}",
                lambda: self._set_pcie_aspm(str(prof["pcie_aspm"])))
+        if "wifi_power_save" in prof:
+            wps = bool(prof["wifi_power_save"])
+            do(f"WiFi.ps={'on' if wps else 'off'}", lambda: self._set_wifi_power_save(wps))
         if "vm_dirty_writeback" in prof or "vm_laptop_mode" in prof:
             dirty_cs = int(prof["vm_dirty_writeback"]) if "vm_dirty_writeback" in prof else None
             laptop_m = int(prof["vm_laptop_mode"]) if "vm_laptop_mode" in prof else None
@@ -120,17 +178,37 @@ class Engine:
         if "ksm" in prof:
             ksm_on = bool(prof["ksm"])
             do(f"VM.ksm={'on' if ksm_on else 'off'}", lambda: self._set_ksm(ksm_on))
+        if "kbd_brightness" in prof or "kbd_rgb" in prof:
+            kb_b = int(prof["kbd_brightness"]) if "kbd_brightness" in prof else None
+            kb_rgb = prof.get("kbd_rgb")
+            do("KBD.backlight", lambda: KbdBackend.set_backlight(kb_b, kb_rgb))
 
         # 3.5) 显示刷新率与 GPU 锁频（混合模式下默认不调 nvidia-smi，避免把独显从 D3cold 唤醒；
         # 若档位显式设置 dgpu_lock_in_hybrid=true 且处于插电态，允许施加/解除锁频以服务 AI/渲染）
-        current = self.detect.mux_actual()
-        core_max = prof.get("dgpu_core_max")
-        mem_max = prof.get("dgpu_mem_max")
-        mem_min = prof.get("dgpu_mem_min")
         has_lock = bool(core_max or mem_max or mem_min)
         if current == "hybrid":
-            ac_on = self.detect.ac_online()
             if has_lock and prof.get("dgpu_lock_in_hybrid") and ac_on is not False:
+                if guard_locked_cap is not None and core_max == guard_locked_cap and not (mem_max or mem_min):
+                    pass
+                else:
+                    parts = []
+                    if core_max:
+                        parts.append(f"core≤{core_max}")
+                    if mem_min and not mem_max:
+                        parts.append(f"mem≥{mem_min}")
+                    elif mem_max:
+                        parts.append(f"mem≤{mem_max}")
+                    do("GPU.锁频 " + " ".join(parts),
+                       lambda: self._lock_gpu(core_max, mem_max, mem_min))
+            elif not has_lock and (guard_locked_cap is not None or (ac_on is True and GpuBackend.power_state() == "D0")):
+                do("GPU.解除锁频", self._unlock_gpu)
+            else:
+                steps.append(Step("GPU.锁频", True,
+                                  "混合模式下交由 RTD3/D3cold 休眠，跳过 nvidia-smi", skipped=True))
+        elif has_lock:
+            if guard_locked_cap is not None and core_max == guard_locked_cap and not (mem_max or mem_min):
+                pass
+            else:
                 parts = []
                 if core_max:
                     parts.append(f"core≤{core_max}")
@@ -140,23 +218,8 @@ class Engine:
                     parts.append(f"mem≤{mem_max}")
                 do("GPU.锁频 " + " ".join(parts),
                    lambda: self._lock_gpu(core_max, mem_max, mem_min))
-            elif not has_lock and ac_on is True and GpuBackend.power_state() == "D0":
-                do("GPU.解除锁频", self._unlock_gpu)
-            else:
-                steps.append(Step("GPU.锁频", True,
-                                  "混合模式下交由 RTD3/D3cold 休眠，跳过 nvidia-smi", skipped=True))
-        elif has_lock:
-            parts = []
-            if core_max:
-                parts.append(f"core≤{core_max}")
-            if mem_min and not mem_max:
-                parts.append(f"mem≥{mem_min}")
-            elif mem_max:
-                parts.append(f"mem≤{mem_max}")
-            do("GPU.锁频 " + " ".join(parts),
-               lambda: self._lock_gpu(core_max, mem_max, mem_min))
         else:
-            # 无锁频配置的档位（插电场景）一律解除锁频
+            # 无锁频配置的档位（插电场景）一律解除锁频（同时释放过渡护栏）
             do("GPU.解除锁频", self._unlock_gpu)
 
         refresh_hz = prof.get("refresh_hz")
@@ -201,7 +264,12 @@ class Engine:
         """回到出厂风格的安全状态（不改 MUX）。"""
         skip_unlock = (self.detect.mux_actual() == "hybrid"
                        and GpuBackend.power_state() in ("D3hot", "D3cold"))
+        vf_reset_step = (
+            Step("GPU.VF清零", True, "混合模式独显休眠中，跳过 NVAPI V/F", skipped=True)
+            if skip_unlock else self.gpu.apply_vf_curve(None, reset=True)
+        )
         steps = [
+            self.cpu.set_online_cores(0),
             self.ec.set_quiet_boost(0),
             self.ec.set_perf_mode("balanced", force=True),
             self.cpu.set_epp("balance_performance"),
@@ -209,16 +277,22 @@ class Engine:
             self.cpu.set_max_mhz(0),
             self._reset_ppt() if self.state.ppt_modified else self.cpu.apply_ppt(None),
             self.cpu.apply_co(0),
+            self.cpu.apply_curve_shaper(None),
             self.gpu.set_powerd(False),
             self.gpu.set_ctgp(0),
             self.gpu.set_clock_offsets(0, 0),
+            vf_reset_step,
             (Step("GPU.解除锁频", True, "混合模式独显休眠中，跳过 nvidia-smi", skipped=True)
              if skip_unlock else self._unlock_gpu()),
             self._set_igpu_dpm("auto"),
+            self._set_panel_power_savings(0),
             self._set_pcie_aspm("performance"),
+            self._set_wifi_power_save(False),
             self._set_vm_tuning(500, None),
             self._set_ksm(False),
         ]
+        if not skip_unlock and vf_reset_step.ok and not vf_reset_step.skipped:
+            self.state.vf_modified = False
         ok = all(s.ok or s.skipped for s in steps)
         on_ac = self.cfg.get("general.on_ac", "office")
         refresh_hz = (self.cfg.profiles.get(on_ac) or {}).get("refresh_hz", 240)
@@ -313,6 +387,59 @@ class Engine:
         except OSError as exc:
             return Step(f"iGPU.dpm={level}", False, str(exc))
         return Step(f"iGPU.dpm={level}", cur == level, cur)
+
+    @staticmethod
+    def _find_panel_power_savings_path() -> str | None:
+        for p in sorted(glob.glob("/sys/class/drm/card*-eDP-*/amdgpu/panel_power_savings")):
+            if Path(p).exists():
+                return p
+        return None
+
+    @staticmethod
+    def _set_panel_power_savings(level: int) -> Step:
+        if level < 0 or level > 4:
+            return Step(f"iGPU.abm={level}", False, "非法 ABM 档位（可选 0..4）")
+        path = Engine._find_panel_power_savings_path()
+        if not path:
+            return Step(f"iGPU.abm={level}", True, "未检测到 AMD 面板省电节点，跳过", skipped=True)
+        try:
+            write_text(path, int(level))
+            cur = read_text(path)
+        except (FileNotFoundError, PermissionError):
+            return Step(f"iGPU.abm={level}", True, "AMD 面板省电节点不可写，跳过", skipped=True)
+        except OSError as exc:
+            if exc.errno == errno.EBUSY:
+                return Step(f"iGPU.abm={level}", True, "DRM 主控占用，由桌面色彩电源偏好管理，跳过", skipped=True)
+            return Step(f"iGPU.abm={level}", False, str(exc))
+        return Step(f"iGPU.abm={level}", cur == str(level), cur)
+
+    @staticmethod
+    def _set_wifi_power_save(on: bool) -> Step:
+        name = f"WiFi.ps={'on' if on else 'off'}"
+        iw = shutil.which("iw")
+        if not iw:
+            return Step(name, True, "未安装 iw，跳过", skipped=True)
+        ifaces = sorted(Path(p).parent.name for p in glob.glob("/sys/class/net/*/wireless"))
+        if not ifaces:
+            return Step(name, True, "未检测到无线网卡，跳过", skipped=True)
+        val = "on" if on else "off"
+        errs: list[str] = []
+        for iface in ifaces:
+            try:
+                r = subprocess.run([iw, "dev", iface, "set", "power_save", val],
+                                   capture_output=True, text=True, timeout=3, check=False)
+                if r.returncode != 0:
+                    msg = (r.stderr or r.stdout).strip()
+                    if "not permitted" in msg.lower() or "permission" in msg.lower():
+                        return Step(name, True, f"无权限设置 Wi-Fi 省电（{msg}），跳过", skipped=True)
+                    errs.append(f"{iface}:{msg}")
+            except PermissionError:
+                return Step(name, True, "无权限设置 Wi-Fi 省电，跳过", skipped=True)
+            except OSError as exc:
+                errs.append(f"{iface}:{exc}")
+        if errs:
+            return Step(name, False, "; ".join(errs))
+        return Step(name, True, ",".join(ifaces))
 
     @staticmethod
     def _set_pcie_aspm(policy: str) -> Step:
@@ -501,12 +628,16 @@ class Engine:
             "fans": snap.get("fans"),
             "dgpu_power_state": snap.get("dgpu_power_state"),
             "dgpu": self.gpu.nvidia_smi(),
+            "igpu": snap.get("igpu"),
             "cpu": self.cpu.info(),
             "epp_choices": self.cpu.epp_choices(),
             "ryzenadj": {"installed": bool(shutil.which(self.cpu.ryzenadj))},
             "ec": {"available": self.ec.available, "error": self.ec.error,
                    "mode": self.ec.current_mode() if self.ec.available else None,
                    "perf_owner": self.ec.perf_owner},
+            "kbd": KbdBackend.status(),
+            "battery_limit": self.ec.battery_limit_status(),
+            "aux_switches": self.ec.aux_switches_status(),
             "ctgp_path": self.gpu.ctgp_path(),
             "steps": self.state.steps,
             "profiles": [{"name": n, "label": p.get("label", n), "desc": p.get("desc", "")}
@@ -521,6 +652,25 @@ class Engine:
             return self.cfg.get("general.on_ac", "office")
         return self.cfg.get("general.on_ac", "office") if ac else self.cfg.get(
             "general.on_battery", "battery")
+
+    def set_kbd(self, brightness: int | None = None, rgb: list[int] | None = None) -> dict[str, Any]:
+        st = KbdBackend.set_backlight(brightness, rgb)
+        return {"ok": st.ok, "detail": st.detail, "kbd": KbdBackend.status()}
+
+    def set_battery_limit(self, pct: int) -> dict[str, Any]:
+        st = self.ec.set_battery_limit(pct)
+        return {"ok": st.ok, "detail": st.detail, "battery_limit": self.ec.battery_limit_status()}
+
+    def set_aux_switch(self, name: str, enabled: bool) -> dict[str, Any]:
+        st = self.ec.set_aux_switch(name, enabled)
+        return {"ok": st.ok, "detail": st.detail, "aux_switches": self.ec.aux_switches_status()}
+
+    def smu_co(self) -> dict[str, Any]:
+        return {"ok": True, "core_co": self.cpu.read_core_cos(8)}
+
+    def set_curve_shaper(self, cfg: dict[str, Any] | None) -> dict[str, Any]:
+        st = self.cpu.apply_curve_shaper(cfg)
+        return {"ok": st.ok, "detail": st.detail}
 
     def apply_auto(self) -> dict[str, Any]:
         name = self.auto_profile()

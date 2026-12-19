@@ -105,27 +105,60 @@ class TestEngineAndDaemon(unittest.TestCase):
         eng = Engine(self.cfg)
         self.assertIsInstance(eng._mux_consistent(), bool)
 
+    @staticmethod
+    def _mock_apply_env(eng: Engine):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        for obj, attr, ret in (
+            (eng.ec, "set_quiet_boost", Step("EC.quiet", True, "ok")),
+            (eng.cpu, "set_epp", Step("CPU.epp", True, "ok")),
+            (eng.cpu, "set_boost", Step("CPU.boost", True, "ok")),
+            (eng.cpu, "set_max_mhz", Step("CPU.max", True, "ok")),
+            (eng.cpu, "apply_co", Step("CPU.co", True, "ok")),
+            (eng.gpu, "set_powerd", Step("GPU.powerd", True, "ok")),
+            (eng.gpu, "set_ctgp", Step("GPU.ctgp", True, "ok")),
+            (eng.gpu, "set_clock_offsets", Step("GPU.偏移", True, "ok")),
+            (eng.gpu, "apply_vf_curve", Step("GPU.VF曲线", True, "ok")),
+            (eng, "_lock_gpu", Step("GPU.锁频", True, "ok")),
+            (eng, "_set_igpu_dpm", Step("iGPU.dpm", True, "ok")),
+            (eng, "_set_pcie_aspm", Step("PCIe.aspm", True, "ok")),
+            (eng, "_set_vm_tuning", Step("VM.回写策略", True, "ok")),
+            (eng, "_unlock_gpu", Step("GPU.unlock", True, "ok")),
+        ):
+            stack.enter_context(patch.object(obj, attr, return_value=ret))
+        return stack
+
     def test_ppt_reset_note_when_no_default(self) -> None:
         eng = Engine(self.cfg)
-        with patch.object(eng.cpu, "apply_ppt", return_value=Step("CPU.ppt", True, "ok")), \
-             patch.object(eng.ec, "set_quiet_boost", return_value=Step("EC.quiet", True, "ok")), \
-             patch.object(eng.cpu, "set_epp", return_value=Step("CPU.epp", True, "ok")), \
-             patch.object(eng.cpu, "set_boost", return_value=Step("CPU.boost", True, "ok")), \
-             patch.object(eng.cpu, "set_max_mhz", return_value=Step("CPU.max", True, "ok")), \
-             patch.object(eng.cpu, "apply_co", return_value=Step("CPU.co", True, "ok")), \
-             patch.object(eng.gpu, "set_powerd", return_value=Step("GPU.powerd", True, "ok")), \
-             patch.object(eng.gpu, "set_ctgp", return_value=Step("GPU.ctgp", True, "ok")), \
-             patch.object(eng.gpu, "set_clock_offsets", return_value=Step("GPU.偏移", True, "ok")), \
-             patch.object(eng, "_set_igpu_dpm", return_value=Step("iGPU.dpm", True, "ok")), \
-             patch.object(eng, "_set_pcie_aspm", return_value=Step("PCIe.aspm", True, "ok")), \
-             patch.object(eng, "_set_vm_tuning", return_value=Step("VM.回写策略", True, "ok")), \
-             patch.object(eng, "_unlock_gpu", return_value=Step("GPU.unlock", True, "ok")):
-            eng.apply("ai")
-            self.assertTrue(eng.state.ppt_modified)
-            res = eng.apply("office")
+        cpu_sec = eng.cfg.main.get("cpu")
+        prev_default = cpu_sec.pop("default_ppt", None) if isinstance(cpu_sec, dict) else None
+        try:
+            with self._mock_apply_env(eng), \
+                 patch.object(eng.cpu, "apply_ppt", return_value=Step("CPU.ppt", True, "ok")):
+                eng.apply("ai")
+                self.assertTrue(eng.state.ppt_modified)
+                res = eng.apply("office")
+        finally:
+            if isinstance(cpu_sec, dict) and prev_default is not None:
+                cpu_sec["default_ppt"] = prev_default
         ppt_steps = [s for s in res["steps"] if s["name"] == "CPU.ppt"]
         self.assertEqual(len(ppt_steps), 1)
         self.assertIn("重启恢复", ppt_steps[0]["detail"])
+
+    def test_ppt_reset_restores_configured_default_ppt(self) -> None:
+        eng = Engine(self.cfg)
+        expected = dict(eng.cfg.get("cpu.default_ppt"))
+        self.assertEqual(expected, {"stapm": 125, "fast": 145, "slow": 135, "tctl": 94})
+        with self._mock_apply_env(eng), \
+             patch.object(eng.cpu, "apply_ppt", return_value=Step("CPU.ppt", True, "ok")) as m_ppt:
+            eng.apply("game")
+            self.assertTrue(eng.state.ppt_modified)
+            res = eng.apply("office")
+        self.assertFalse(eng.state.ppt_modified)
+        self.assertEqual(m_ppt.call_args_list[-1].args[0], expected)
+        ppt_steps = [s for s in res["steps"] if s["name"] == "CPU.ppt"]
+        self.assertEqual(len(ppt_steps), 1)
+        self.assertFalse(ppt_steps[0]["skipped"])
 
     def test_mux_snapshot_rejects_unknown(self) -> None:
         mux = MuxBackend(self.cfg)
@@ -141,6 +174,29 @@ class TestEngineAndDaemon(unittest.TestCase):
             res = GpuBackend.nvidia_smi()
         mock_run.assert_not_called()
         self.assertTrue(res.get("suspended"))
+
+    def test_gpu_set_powerd_resets_start_limit_on_failure(self) -> None:
+        from jlpower.backends import GpuBackend
+        gpu = GpuBackend(self.cfg, ECBackend(self.cfg))
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["systemctl", "start"] and sum(1 for c in calls if c[:2] == ["systemctl", "start"]) == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", "start-limit-hit")
+            if cmd[:2] == ["systemctl", "is-active"]:
+                return subprocess.CompletedProcess(cmd, 0, "active\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch("subprocess.run", side_effect=fake_run):
+            st = gpu.set_powerd(True)
+        self.assertTrue(st.ok)
+        self.assertEqual(calls, [
+            ["systemctl", "start", "nvidia-powerd.service"],
+            ["systemctl", "reset-failed", "nvidia-powerd.service"],
+            ["systemctl", "start", "nvidia-powerd.service"],
+            ["systemctl", "is-active", "nvidia-powerd.service"],
+        ])
 
     def test_lock_gpu_checks_returncode(self) -> None:
         eng = Engine(self.cfg)
@@ -191,6 +247,7 @@ class TestEngineAndDaemon(unittest.TestCase):
              patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
              patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
              patch.object(eng.gpu, "set_clock_offsets", return_value=Step("O", True, "ok")), \
+             patch.object(eng.gpu, "apply_vf_curve", return_value=Step("VF", True, "ok")), \
              patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")), \
              patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
              patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
@@ -764,6 +821,52 @@ class TestLinuxFixIntegration(unittest.TestCase):
             self.assertFalse(ok.skipped)
             self.assertEqual(dpm.read_text(encoding="utf-8").strip(), "low")
 
+        bad_abm = Engine._set_panel_power_savings(9)
+        self.assertFalse(bad_abm.ok)
+        with patch.object(Engine, "_find_panel_power_savings_path", return_value=None):
+            skip_abm = Engine._set_panel_power_savings(2)
+        self.assertTrue(skip_abm.ok and skip_abm.skipped)
+        with tempfile.TemporaryDirectory() as tmp:
+            abm = Path(tmp) / "panel_power_savings"
+            abm.write_text("0\n", encoding="utf-8")
+            with patch.object(Engine, "_find_panel_power_savings_path", return_value=str(abm)):
+                ok_abm = Engine._set_panel_power_savings(2)
+            self.assertTrue(ok_abm.ok and not ok_abm.skipped)
+            self.assertEqual(abm.read_text(encoding="utf-8").strip(), "2")
+
+        with patch.object(Engine, "_find_panel_power_savings_path", return_value="/tmp/fake_abm"), \
+             patch("jlpower.engine.write_text", side_effect=OSError(16, "Device or resource busy")):
+            busy_abm = Engine._set_panel_power_savings(2)
+        self.assertTrue(busy_abm.ok and busy_abm.skipped)
+
+        with patch("shutil.which", return_value="/usr/bin/iw"), \
+             patch("glob.glob", return_value=["/sys/class/net/wlp3s0/wireless"]), \
+             patch("subprocess.run", return_value=subprocess.CompletedProcess(["iw"], 0, "", "")) as mock_iw:
+            st_wifi = Engine._set_wifi_power_save(True)
+        self.assertTrue(st_wifi.ok and not st_wifi.skipped)
+        self.assertEqual(mock_iw.call_args[0][0], ["/usr/bin/iw", "dev", "wlp3s0", "set", "power_save", "on"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cpu_root = Path(tmp) / "cpu"
+            for cid in range(16):
+                cdir = cpu_root / f"cpu{cid}"
+                (cdir / "topology").mkdir(parents=True)
+                (cdir / "topology/physical_package_id").write_text("0\n", encoding="utf-8")
+                (cdir / "topology/core_id").write_text(f"{cid % 8}\n", encoding="utf-8")
+                if cid > 0:
+                    (cdir / "online").write_text("1\n", encoding="utf-8")
+            from jlpower.backends import CpuBackend
+            cpu_be = CpuBackend(load_config(ROOT / "etc"))
+            cpu_be.cpu_sysfs_dir = str(cpu_root)
+            st4 = cpu_be.set_online_cores(4)
+            self.assertTrue(st4.ok and not st4.skipped)
+            online_after = [cid for cid in range(1, 16) if (cpu_root / f"cpu{cid}/online").read_text().strip() == "1"]
+            self.assertEqual(online_after, [1, 2, 3, 8, 9, 10, 11])
+            st_all = cpu_be.set_online_cores(0)
+            self.assertTrue(st_all.ok and not st_all.skipped)
+            online_restored = [cid for cid in range(1, 16) if (cpu_root / f"cpu{cid}/online").read_text().strip() == "1"]
+            self.assertEqual(online_restored, list(range(1, 16)))
+
         cfg = load_config(ROOT / "etc")
         for name in cfg.profile_names:
             prof = cfg.profile(name)
@@ -811,16 +914,19 @@ class TestLinuxFixIntegration(unittest.TestCase):
                      patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")), \
                      patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")), \
                      patch.object(eng.gpu, "set_clock_offsets", return_value=Step("O", True, "ok")) as m_off, \
+                     patch.object(eng.gpu, "apply_vf_curve", return_value=Step("VF", True, "ok")) as m_vf, \
                      patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")), \
                      patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")), \
                      patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")), \
                      patch.object(eng, "_lock_gpu", return_value=Step("L", True, "ok")), \
                      patch.object(eng, "_unlock_gpu", return_value=Step("U", True, "ok")), \
                      patch.object(eng.detect, "mux_actual", return_value="direct"):
-                    eng.apply("game")
+                    eng.apply("ai")
                     eng.apply("office")
-                self.assertEqual(m_off.call_args_list[0].args, (350, 1500))
+                self.assertEqual(m_off.call_args_list[0].args, (0, 1500))
                 self.assertEqual(m_off.call_args_list[1].args, (0, 0))
+                self.assertEqual(m_vf.call_args_list[0].args[0], eng.cfg.profile("ai")["dgpu_vf"])
+                self.assertTrue(m_vf.call_args_list[1].kwargs.get("reset"))
 
         # _lock_gpu(None, None, mem_min=14001) runs -rgc and -lmc 14001,17000
         with tempfile.TemporaryDirectory() as tmp:
@@ -1133,6 +1239,96 @@ class TestTopPower(unittest.TestCase):
         self.assertAlmostEqual(r2["cpu"]["pkg"], 40.0, places=1)
         self.assertEqual(r2["cpu"]["core"], r1["cpu"]["core"])
 
+    def test_top_portrait_layout_and_help_no_clipping(self) -> None:
+        mod = self._load_top_mod()
+        sample = {
+            "cpu": {"pkg": 54.5, "core": 2.4, "soc": 12.0, "core_scope": "all",
+                    "mhz": 5212.0, "epp": "performance", "boost": "1"},
+            "dgpu": {"power": 155.0, "util": 99.0, "clock": 2767.0, "mem": 14751.0,
+                     "limit_w": 170.0, "max_limit_w": 175.0, "temp": 84.5,
+                     "vram_used": 5981.0, "vram_total": 12227.0, "pcie_gen": 4.0, "pcie_width": 8.0},
+            "igpu": 0.02,
+            "bat": {"cap": 100.0, "status": "Full", "energy_wh": 80.1, "volt": 16.77,
+                    "amp": 0.0, "cycles": 0, "health": 100.0},
+            "temps": {"tctl": 84.0, "tccd1": 79.5, "tccd2": 76.0},
+            "fan": {"rpm": 4791, "rpm_gpu": 4753, "level": 200, "level_gpu": 200},
+            "ec": {"label": "狂暴"},
+            "nvme": [{"name": "ZHITAI TiP", "temp": 56.0}, {"name": "YMTC PC41Q", "temp": 53.0}],
+            "mem": {"used_gb": 11.7, "total_gb": 14.8, "pct": 79.0, "spd_temp": 61.0},
+            "io": {"rd": 1.0, "wr": 2.0},
+            "net": {"rx": 0.12, "tx": 0.34},
+            "wifi": {"temp": 48.0},
+            "profile": "game", "mux": "direct", "total": 219.5, "load": "2.10", "src": "estimate",
+        }
+        with mod.LOCK:
+            mod.SNAP.clear()
+            mod.SNAP.update(sample)
+            for k in mod.HIST:
+                mod.HIST[k].clear()
+            mod.HIST["cpu"].extend([40.0, 54.5])
+            mod.HIST["dgpu"].extend([140.0, 155.0])
+            mod.HIST["total"].extend([190.0, 219.5])
+
+        for rows, cols in ((36, 48), (40, 68)):
+            scr = mod._PreviewScreen(rows, cols, color=False)
+            mod.draw(scr)
+            txt = scr.render()
+            for title in ("CPU", "独显", "整机", "温度 / 风扇", "电池", "系统"):
+                self.assertIn(title, txt, f"missing {title} at {cols}x{rows}")
+            for expected in ("4791/4753", "CCD1 79.5℃", "CCD2 76.0℃", "WiFi 48℃", "循环0 健康100%"):
+                self.assertIn(expected, txt, f"missing {expected} at {cols}x{rows}")
+            for line in txt.splitlines():
+                if line.startswith(("╭", "│", "╰")):
+                    self.assertEqual(mod._dw(line), cols, f"broken border at {cols}x{rows}: {line!r}")
+
+        help_scr = mod._PreviewScreen(28, 46, color=False)
+        mod.draw_help(help_scr)
+        help_txt = help_scr.render()
+        self.assertIn("jlpower-top 帮助", help_txt)
+        for line in help_txt.splitlines():
+            if line.startswith(("╭", "│", "╰")):
+                self.assertTrue(line.endswith(("╮", "│", "╯")), f"broken help border: {line!r}")
+
+    def test_top_fan_val_and_zero_rpm_display(self) -> None:
+        mod = self._load_top_mod()
+        self.assertEqual(mod._fan_val(0), "0")
+        self.assertEqual(mod._fan_val(None), "—")
+        self.assertEqual(mod._fan_val(2986), "2986")
+        sample = {
+            "ts": 100.0,
+            "ec": "狂暴",
+            "mode": "狂暴",
+            "profile": "game",
+            "cpu": {"util": 25.0, "mhz": 3500, "pkg_w": 30.0, "core_w": 20.0,
+                    "cores": [3500.0] * 4, "epp": "performance", "boost": 1, "cap_mhz": 5460,
+                    "c0": 10.0, "c6": 80.0},
+            "dgpu": {"present": True, "pci_state": "D0", "util": 0, "mem_util": 0,
+                     "sclk": 180, "mclk": 405, "power": 15.0, "limit": 25.0,
+                     "temp": 45.0, "pstate": "P8", "vram_used": 500, "vram_total": 12288,
+                     "throttle": "PwrCap"},
+            "igpu": 0.5,
+            "total": 45.5,
+            "src": "comp",
+            "temps": {"tctl": 60.0, "tccd1": 55.0, "tccd2": 52.0},
+            "fan": {"rpm": 0, "rpm_gpu": 2961, "level": None, "level_gpu": None},
+            "bat": {"status": "Charging", "cap": 85, "energy_wh": 68.0, "smooth_w": 25.0,
+                    "volt": 16.0, "amp": 1.5, "runtime_h": None, "to_full_h": 0.4,
+                    "cycles": 0, "health": 100.0, "charge_w": 25.0},
+            "nvme": [],
+            "wifi": None,
+            "io": {"rd": 0.0, "wr": 0.0},
+            "mem": {"used_gb": 8.0, "total_gb": 32.0, "pct": 25.0, "spd_temp": 40.0},
+            "net": {"rx_kbs": 0.0, "tx_kbs": 0.0},
+            "procs": [],
+            "gpu_procs": [],
+        }
+        with mod.LOCK:
+            mod.SNAP.clear()
+            mod.SNAP.update(sample)
+        scr = mod._PreviewScreen(10, 48, color=False)
+        mod._sec_thermal_portrait(scr, 0, 0, 48, sample, False)
+        self.assertIn("风扇 0/2961", scr.render())
+
     def test_daemon_gpu_guard_recovers_zeroed_offsets(self) -> None:
         from jlpower.backends import GpuBackend
         from jlpower.daemon import Daemon
@@ -1143,13 +1339,31 @@ class TestTopPower(unittest.TestCase):
                 "JLPOWER_STATE": str(Path(tmp) / "state"),
             }):
                 d = Daemon(str(ROOT / "etc"))
-                d.engine.state.profile = "game"
+                d.engine.state.profile = "ai"
                 with patch.object(GpuBackend, "power_state", return_value="D0"), \
                      patch.object(d.engine.gpu, "get_clock_offsets", return_value=(0, 0)), \
                      patch.object(d.engine.gpu, "set_clock_offsets",
-                                  return_value=Step("GPU", True, "ok")) as m_set:
+                                  return_value=Step("GPU", True, "ok")) as m_set, \
+                     patch.object(d.engine, "_lock_gpu", return_value=Step("GPU.锁频", True, "ok")) as m_lock, \
+                     patch.object(d.engine.gpu, "apply_vf_curve",
+                                  return_value=Step("GPU.VF", True, "ok")) as m_vf:
                     self.assertTrue(d._poll_gpu_guard())
-                    m_set.assert_called_once_with(350, 1500)
+                    m_set.assert_called_once_with(0, 1500)
+                    m_lock.assert_called_once_with(3050, None, None)
+                    m_vf.assert_called_once()
+
+                # Legacy NVML-only profile without dgpu_vf still recovers core+mem offset
+                d.engine.cfg.profiles["legacy_test"] = {
+                    "dgpu_core_offset": 350, "dgpu_mem_offset": 1500
+                }
+                d.engine.state.profile = "legacy_test"
+                with patch.object(GpuBackend, "power_state", return_value="D0"), \
+                     patch.object(d.engine.gpu, "get_clock_offsets", return_value=(0, 0)), \
+                     patch.object(d.engine.gpu, "set_clock_offsets",
+                                  return_value=Step("GPU", True, "ok")) as m_set_leg:
+                    self.assertTrue(d._poll_gpu_guard())
+                    m_set_leg.assert_called_once_with(350, 1500)
+                d.engine.state.profile = "game"
 
                 # Non-zero manual OC should not be overwritten
                 with patch.object(GpuBackend, "power_state", return_value="D0"), \
@@ -1161,11 +1375,346 @@ class TestTopPower(unittest.TestCase):
                 # Sleeping dGPU (D3cold) must not be touched
                 with patch.object(GpuBackend, "power_state", return_value="D3cold"), \
                      patch.object(d.engine.gpu, "get_clock_offsets") as m_get, \
-                     patch.object(d.engine.gpu, "set_clock_offsets") as m_set3:
+                     patch.object(d.engine.gpu, "set_clock_offsets") as m_set3, \
+                     patch.object(d.engine.gpu, "apply_vf_curve") as m_vf3:
                     self.assertIsNone(GpuBackend.get_clock_offsets())
                     self.assertTrue(d._poll_gpu_guard())
                     m_get.assert_not_called()
                     m_set3.assert_not_called()
+                    m_vf3.assert_not_called()
+
+    def test_nvapi_vf_domain_boundary_and_segmented_plan(self) -> None:
+        import struct
+        from jlpower import nvapi_vf
+
+        # Construct fake GetStatus / GetControl buffers mimicking RTX 5070 Ti Laptop:
+        # idx 0..4 ascending graphics points, idx 5 drops voltage (foreign domain)
+        sbuf = bytearray(nvapi_vf.STATUS_SIZE)
+        cbuf = bytearray(nvapi_vf.CONTROL_SIZE)
+        mask = bytearray(nvapi_vf.MASK_BYTES)
+        samples = [
+            (0, 180000, 450000, 0),
+            (25, 1065000, 610000, 0),
+            (35, 1500000, 700000, 0),
+            (45, 2000000, 760000, 0),
+            (95, 2900000, 1000000, 0),
+            (126, 3082000, 1240000, 0),
+            (127, 405000, 525000, 0),  # Foreign domain after 1240 mV -> must truncate!
+        ]
+        for idx, f_khz, v_uv, d_khz in samples:
+            mask[idx // 8] |= 1 << (idx % 8)
+            struct.pack_into("<II", sbuf, nvapi_vf.STATUS_ENTRIES_OFF + idx * nvapi_vf.STATUS_STRIDE, f_khz, v_uv)
+            struct.pack_into("<i", cbuf, nvapi_vf.CONTROL_ENTRIES_OFF + idx * nvapi_vf.CONTROL_STRIDE + nvapi_vf.CONTROL_DELTA_OFF, d_khz)
+
+        pts = nvapi_vf.extract_graphics_domain(sbuf, cbuf, mask, scale=1)
+        self.assertEqual([p.index for p in pts], [0, 25, 35, 45, 95, 126])
+
+        plan = nvapi_vf.plan_segmented_vf_offsets(
+            pts,
+            {"protect_below_mv": 650, "ramp_end_mv": 750, "offset_mhz": 350, "cap_mhz": 3150},
+        )
+        # Low-voltage / Max-Q step untouched
+        self.assertEqual(plan[0], 0)
+        self.assertEqual(plan[25], 0)
+        # Ramp point at 700mV is half of +352.5MHz -> +176.25MHz snapped to 7500kHz grid = +180000 kHz
+        self.assertEqual(plan[35], 180000)
+        # Sweet spot at 760mV gets full +350MHz snapped to 7500kHz grid = +352500 kHz
+        self.assertEqual(plan[45], 352500)
+        # Tail flattened at <= 3150 MHz: at 1000mV (base 2900MHz), 3150-2900 = +250MHz -> floor step 247500
+        self.assertLessEqual(2900000 + plan[95], 3150000)
+        self.assertLessEqual(3082000 + plan[126], 3150000)
+        self.assertNotIn(127, plan)
+
+        # Piecewise knots + explicit point_deltas override
+        kplan = nvapi_vf.plan_segmented_vf_offsets(
+            pts,
+            {
+                "protect_below_mv": 650,
+                "knots": [[650, 0], [750, 300], [900, 360], [1050, 375]],
+                "point_deltas": {"45": 330},
+                "cap_mhz": 3050,
+            },
+        )
+        self.assertEqual(kplan[0], 0)
+        self.assertEqual(kplan[25], 0)
+        self.assertEqual(kplan[35], 150000)
+        self.assertEqual(kplan[45], 330000)
+        self.assertLessEqual(2900000 + kplan[95], 3050000)
+        self.assertLessEqual(3082000 + kplan[126], 3050000)
+
+    def test_nvapi_vf_d3cold_skips_and_engine_vf_order(self) -> None:
+        from jlpower import nvapi_vf
+        from jlpower.backends import GpuBackend
+
+        with patch.object(nvapi_vf, "dgpu_power_state", return_value="D3cold"), \
+             patch("subprocess.run") as m_sub:
+            res = nvapi_vf.run_isolated("apply", {"vf_cfg": {"offset_mhz": 350}})
+        m_sub.assert_not_called()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["skipped"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                "JLPOWER_RUN": str(Path(tmp) / "run"),
+                "JLPOWER_STATE": str(Path(tmp) / "state"),
+            }):
+                eng = Engine(load_config(ROOT / "etc"))
+                call_order = []
+                import contextlib
+                with contextlib.ExitStack() as stack:
+                    for ctx in (
+                        patch.object(eng.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")),
+                        patch.object(eng.ec, "set_perf_mode", return_value=Step("P", True, "ok")),
+                        patch.object(eng.cpu, "set_epp", return_value=Step("E", True, "ok")),
+                        patch.object(eng.cpu, "set_boost", return_value=Step("B", True, "ok")),
+                        patch.object(eng.cpu, "set_max_mhz", return_value=Step("M", True, "ok")),
+                        patch.object(eng.cpu, "apply_ppt", return_value=Step("T", True, "ok")),
+                        patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")),
+                        patch.object(eng.cpu, "apply_curve_shaper", return_value=Step("CS", True, "ok")),
+                        patch.object(eng.gpu, "set_powerd", return_value=Step("G", True, "ok")),
+                        patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")),
+                        patch.object(eng.detect, "mux_actual", return_value="direct"),
+                        patch.object(eng.detect, "ac_online", return_value=True),
+                        patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")),
+                        patch.object(eng, "_set_pcie_aspm", return_value=Step("A", True, "ok")),
+                        patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")),
+                        patch.object(eng, "_set_ksm", return_value=Step("K", True, "ok")),
+                        patch.object(eng, "_unlock_gpu", return_value=Step("U", True, "ok")),
+                        patch.object(eng.gpu, "set_clock_offsets",
+                                     side_effect=lambda c, m: (call_order.append(("offset", c, m)), Step("O", True, "ok"))[1]),
+                        patch.object(eng, "_lock_gpu",
+                                     side_effect=lambda c, m1, m2: (call_order.append(("lock", c)), Step("L", True, "ok"))[1]),
+                        patch.object(eng.gpu, "apply_vf_curve",
+                                     side_effect=lambda cfg, cap_mhz=None, reset=False: (call_order.append(("vf", reset)), Step("VF", True, "ok"))[1]),
+                    ):
+                        stack.enter_context(ctx)
+                    res = eng.apply("ai")
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(eng.state.vf_modified)
+                    self.assertEqual(call_order, [("offset", 0, 1500), ("lock", 3050), ("vf", False)])
+
+                    call_order.clear()
+                    res2 = eng.apply("office")
+                    self.assertTrue(res2["ok"])
+                    self.assertFalse(eng.state.vf_modified)
+                    self.assertIn(("vf", True), call_order)
+
+
+class TestUniwillFanCurve(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = load_config(ROOT / "etc")
+
+    def test_wmi_fan_pwm_and_auto_no_0741(self) -> None:
+        from jlpower.backends import ECBackend
+
+        ec = ECBackend(self.cfg)
+        ec._available = True
+        calls: list[str] = []
+
+        def fake_acpi(cmd: str) -> int:
+            calls.append(cmd)
+            if "ECRR 0x0751" in cmd:
+                return 0x10
+            return 0
+
+        with patch.object(ec, "_acpi", side_effect=fake_acpi):
+            st = ec.set_fan_pwm(0, 70)
+            self.assertTrue(st.ok)
+        # 必须置 0x0751 |= 0x40 (0x50)，绝不能碰 0x0741
+        self.assertTrue(any("ECRW 0x0751 0x50" in c for c in calls))
+        self.assertFalse(any("0741" in c for c in calls))
+        # 0 映射到 1 (tuxedo 防 3 分钟回转规则)，70 -> 0x46
+        wmi_calls = [c for c in calls if "WMBC 0 2 b" in c]
+        self.assertEqual(len(wmi_calls), 2)
+        self.assertTrue(wmi_calls[0].split(" b")[1].startswith("04180100"))
+        self.assertTrue(wmi_calls[1].split(" b")[1].startswith("09184600"))
+
+        with patch.object(ec, "read_reg", return_value=(True, 0x50)), \
+             patch.object(ec, "write_reg", return_value=Step("EC", True, "ok")) as m_wr:
+            st2 = ec.set_fan_pwm_auto()
+        self.assertTrue(st2.ok)
+        m_wr.assert_called_once_with(0x0751, 0x10)
+
+        with patch.object(ec, "read_reg", return_value=(True, 0x50)):
+            cm = ec.current_mode()
+        self.assertEqual(cm["base"], 0x10)
+        self.assertTrue(cm["full_fan"])
+        self.assertEqual(cm["label"], "内部1")
+
+    def test_fan_curve_hysteresis_slew_ramp_guard_and_key_yield(self) -> None:
+        from jlpower.fan_curve import FanCurveController, interpolate_pwm
+
+        pts = [[48, 0], [56, 42], [76, 100], [90, 200]]
+        self.assertEqual(interpolate_pwm(40.0, pts), 0)
+        self.assertEqual(interpolate_pwm(66.0, pts), 71)
+        self.assertEqual(interpolate_pwm(95.0, pts), 200)
+
+        ctl = FanCurveController(self.cfg)
+        writes: list[tuple[int, int]] = []
+        hw_pwm = {"pwm_cpu": 0, "pwm_gpu": 0}
+        ec_mode = {"value": 0x50}
+
+        fake_ec = type("EC", (), {
+            "available": True,
+            "BIT_FULL_FAN": 0x40,
+            "current_mode": lambda _self: dict(ec_mode),
+            "read_fan_pwm": lambda _self: dict(hw_pwm),
+            "set_fan_pwm": lambda _self, c, g=None, force_rearm=False: (
+                writes.append((c, c if g is None else g)),
+                Step("EC.fan_pwm", True, "ok"),
+            )[1],
+            "set_fan_pwm_auto": lambda _self: Step("EC.fan_pwm=auto", True, "ok"),
+        })()
+
+        # 1) <48C: quiet 曲线初始停转
+        st = ctl.start_curve("curve:quiet", 45.0, 0.0, fake_ec, now=100.0)
+        self.assertTrue(st.ok)
+        self.assertEqual(writes[-1], (0, 0))
+
+        # 2) 50C 未跨过 48+4=52C 滞回门限：仍保持停转，并触发 EC 200 回刷纠偏
+        hw_pwm["pwm_cpu"] = 200
+        res_hyst = ctl.tick(fake_ec, 50.0, 0.0, now=101.0)
+        self.assertTrue(res_hyst["wrote"])
+        self.assertEqual((res_hyst["cpu"], res_hyst["gpu"]), (0, 0))
+
+        # 3) 54C 跨过滞回：从 0 直接跳过失速区启动到 spinup_kick=60
+        hw_pwm["pwm_cpu"], hw_pwm["pwm_gpu"] = 0, 0
+        res_spin = ctl.tick(fake_ec, 54.0, 0.0, now=102.0)
+        self.assertEqual(res_spin["cpu"], 60)
+
+        # 4) CPU 93C 临界保护直接拉满 200；GPU 从 0 跳到 70C（quiet 插值 78 >= kick 60）直接起转到 78
+        res_crit = ctl.tick(fake_ec, 93.0, 70.0, now=103.5)
+        self.assertEqual((res_crit["cpu"], res_crit["gpu"]), (200, 78))
+
+        # 5) 用户按物理键清掉 0x40：控制器自动交还控制权
+        ec_mode["value"] = 0x30
+        res_yield = ctl.tick(fake_ec, 70.0, 60.0, now=105.0)
+        self.assertFalse(res_yield["active"])
+        self.assertTrue(res_yield["yielded"])
+        self.assertEqual(ctl.mode, "auto")
+
+    def test_daemon_fan_curve_d3cold_and_quit_cleanup(self) -> None:
+        from jlpower.backends import GpuBackend
+
+        d = Daemon(str(ROOT / "etc"))
+        with patch.object(type(d.engine.ec), "available", new=True), \
+             patch.object(GpuBackend, "power_state", return_value="D3cold"), \
+             patch.object(d.engine.ec, "read_reg", side_effect=AssertionError("D3cold 不应读 GPU 温度")) as _, \
+             patch.object(d.engine.detect, "thermals", return_value={"cpu_Tctl": 58.0}), \
+             patch.object(d.engine.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")), \
+             patch.object(d.engine.ec, "set_fan_pwm", return_value=Step("PWM", True, "ok")) as m_pwm:
+            res = json.loads(d.SetFan("curve:cool"))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["fan_mode"], "curve")
+            m_pwm.assert_called()
+
+            # 固定 PWM 50% -> 100/200
+            res_pct = json.loads(d.SetFan("50%"))
+            self.assertTrue(res_pct["ok"])
+            self.assertEqual(res_pct["fan_manual"]["target_cpu"], 100)
+
+        with patch.object(type(d.engine.ec), "available", new=True), \
+             patch.object(d.engine.ec, "set_fan_pwm_auto", return_value=Step("A", True, "ok")) as m_auto, \
+             patch.object(d.loop, "quit"):
+            d._quit()
+            m_auto.assert_called_once()
+
+
+class TestOpenRevoFeatures(unittest.TestCase):
+    def test_ec_blast_shield_and_ramfan1p5(self) -> None:
+        from jlpower.backends import ECBackend
+        from jlpower.fan_curve import build_ramfan1p5_entries
+
+        ec = ECBackend(load_config(str(ROOT / "etc")))
+        st_0f5f = ec.write_reg(0x0F5F, 0)
+        self.assertFalse(st_0f5f.ok)
+        self.assertIn("防爆盾", st_0f5f.detail)
+        st_0741 = ec.write_reg(0x0741, 0x01)
+        self.assertFalse(st_0741.ok)
+        st_bat = ec.write_reg(0x07B9, 105)
+        self.assertFalse(st_bat.ok)
+        st_oob = ec.write_reg(0x1000, 1)
+        self.assertFalse(st_oob.ok)
+
+        entries = build_ramfan1p5_entries([(40, 0), (80, 160)], [(40, 0), (80, 170)])
+        ctrl_vals = [v for a, v in entries if a == 0x0F5F]
+        self.assertEqual(len(ctrl_vals), 1)
+        self.assertGreaterEqual(ctrl_vals[0], 0xA0)
+
+    def test_cpu_tdc_coper_and_kbd_backlight(self) -> None:
+        from jlpower.backends import CpuBackend, KbdBackend
+
+        cpu = CpuBackend(load_config(str(ROOT / "etc")))
+        with patch("jlpower.backends.shutil.which", return_value="/usr/bin/ryzenadj"), \
+             patch("jlpower.backends.subprocess.run") as m_run:
+            m_run.return_value = subprocess.CompletedProcess([], 0, "ok", "")
+            st_ppt = cpu.apply_ppt({"stapm": 42, "fast": 52, "slow": 48, "tctl": 85, "tdc": 75})
+            self.assertTrue(st_ppt.ok)
+            cmd_ppt = m_run.call_args[0][0]
+            self.assertIn("--vrm-current=75000", cmd_ppt)
+
+            st_co = cpu.apply_co({0: -25, 2: -20})
+            self.assertTrue(st_co.ok)
+            cmd_co = m_run.call_args[0][0]
+            self.assertIn(f"--set-coper={(-25) & 0xFFFFF}", cmd_co)
+            self.assertIn(f"--set-coper={(2 << 20) | ((-20) & 0xFFFFF)}", cmd_co)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "max_brightness").write_text("4\n", encoding="utf-8")
+            (p / "brightness").write_text("0\n", encoding="utf-8")
+            (p / "multi_intensity").write_text("0 50 50\n", encoding="utf-8")
+            with patch.object(KbdBackend, "KBD_DIR", str(p)):
+                st_kbd = KbdBackend.set_backlight(3, [10, 20, 30])
+                self.assertTrue(st_kbd.ok)
+                self.assertEqual((p / "brightness").read_text(encoding="utf-8").strip(), "3")
+                self.assertEqual((p / "multi_intensity").read_text(encoding="utf-8").strip(), "10 20 30")
+
+    def test_daemon_proc_watcher_auto_switch(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        d.cfg.main.setdefault("watcher", {})["enabled"] = True
+        d.cfg.main["watcher"]["game_procs"] = ["GameThread"]
+        d.engine.state.auto = True
+        d.engine.state.profile = "office"
+
+        with patch.object(d.engine.detect, "ac_online", return_value=True), \
+             patch.object(Daemon, "_scan_proc_comms", return_value={"gamethread", "bash"}), \
+             patch.object(d.engine, "apply", return_value={"ok": True, "profile": "game"}) as m_apply, \
+             patch.object(d, "_maybe_mux"), patch.object(d, "_publish"):
+            def _fake_apply(name):
+                d.engine.state.profile = name
+                return {"ok": True, "profile": name}
+            m_apply.side_effect = _fake_apply
+            d._poll_proc_watcher()
+            m_apply.assert_called_once_with("game")
+            self.assertEqual(d._proc_prev_profile, "office")
+
+        with patch.object(d.engine.detect, "ac_online", return_value=True), \
+             patch.object(Daemon, "_scan_proc_comms", return_value={"bash"}), \
+             patch.object(d.engine, "apply", return_value={"ok": True, "profile": "office"}) as m_apply2, \
+             patch.object(d, "_maybe_mux"), patch.object(d, "_publish"):
+            d._poll_proc_watcher()
+            m_apply2.assert_called_once_with("office")
+            self.assertIsNone(d._proc_prev_profile)
+
+    def test_amd_smu_curve_shaper_encoding_and_parse(self) -> None:
+        from jlpower.amd_smu import SmnMailbox, encode_curve_shaper_arg, parse_curve_shaper_cfg
+
+        arg = encode_curve_shaper_arg(1, low=-10, med=-5, high=0, enable=True)
+        self.assertEqual(arg & 0x7F, 1)
+        self.assertEqual((arg >> 7) & 1, 1)
+        self.assertEqual((arg >> 8) & 0xFF, (-10) & 0xFF)
+        self.assertEqual((arg >> 16) & 0xFF, (-5) & 0xFF)
+        self.assertEqual((arg >> 24) & 0xFF, 0)
+
+        items = parse_curve_shaper_cfg({"min": -10, "med": [-5, -5, 0], "high": {"low": 0, "med": 0, "high": 5}})
+        self.assertEqual(items, [(0, -10, -10, -10), (2, -5, -5, 0), (3, 0, 0, 5)])
+
+        mb = SmnMailbox()
+        with patch.object(mb, "send_rsmu", return_value=(1, 0)) as m_send:
+            ok, _ = mb.apply_curve_shaper({"low": -10})
+            self.assertTrue(ok)
+            m_send.assert_called_once()
 
 
 if __name__ == "__main__":

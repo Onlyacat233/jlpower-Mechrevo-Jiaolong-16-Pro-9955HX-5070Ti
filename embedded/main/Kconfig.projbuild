@@ -1,0 +1,371 @@
+menu "Cooler Node (外置散热器节点)"
+
+    choice COOLER_NODE_ROLE
+        prompt "节点角色 (Node role)"
+        default NODE_ROLE_BLOWER
+        help
+            同一份工程编译两种独立节点角色：
+
+              BLOWER = 压风式底座, DEV_TYPE 0x01, 2 x 12032 12V 4-pin PWM 风扇
+              WATER  = 全铜 240 水冷外机, DEV_TYPE 0x02,
+                       CH0 = 12V 4-pin 水泵, CH1 = 12V 4-pin 冷排扇 + 10K NTC 水温
+
+        config NODE_ROLE_BLOWER
+            bool "BLOWER 压风底座 (DEV_TYPE 0x01)"
+
+        config NODE_ROLE_WATER
+            bool "WATER 水冷外机 (DEV_TYPE 0x02)"
+    endchoice
+
+    config COOLER_DEV_ID_OVERRIDE
+        int "dev_id 覆盖 (-1 = 取 eFuse MAC 末字节)"
+        range -1 255
+        default -1
+
+    menu "Pin assignment"
+
+        config COOLER_PWM_CH0_GPIO
+            int "CH0 PWM GPIO (左扇 / 水泵)"
+            range 0 48 if IDF_TARGET_ESP32S3
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 4
+
+        config COOLER_PWM_CH1_GPIO
+            int "CH1 PWM GPIO (右扇 / 冷排扇)"
+            range 0 48 if IDF_TARGET_ESP32S3
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 5
+
+        config COOLER_TACH_CH0_GPIO
+            int "CH0 TACH GPIO (左扇 / 水泵测速)"
+            range 0 48 if IDF_TARGET_ESP32S3
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 6
+
+        config COOLER_TACH_CH1_GPIO
+            int "CH1 TACH GPIO (右扇 / 冷排扇测速)"
+            range 0 48 if IDF_TARGET_ESP32S3
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 7
+
+        config COOLER_NTC_ADC_GPIO
+            int "NTC ADC GPIO (仅 WATER)"
+            depends on NODE_ROLE_WATER
+            range 0 48 if IDF_TARGET_ESP32S3
+            range 0 21 if IDF_TARGET_ESP32C3
+            default 1 if IDF_TARGET_ESP32S3
+            # ESP32-C3: GPIO3 = ADC1_CH3
+            default 3 if IDF_TARGET_ESP32C3
+    endmenu
+
+    menu "PWM output"
+
+        config COOLER_PWM_FREQ_HZ
+            int "PWM 频率 (Hz)"
+            range 20000 30000
+            default 25000
+
+        choice COOLER_PWM_RES
+            prompt "PWM 分辨率"
+            default COOLER_PWM_10BIT
+
+            config COOLER_PWM_8BIT
+                bool "8-bit (1/255)"
+
+            config COOLER_PWM_10BIT
+                bool "10-bit (1/1023)"
+        endchoice
+
+        config COOLER_PWM_INVERTED
+            bool "驱动级反相 (1kΩ + S8050/2N7002 开漏)"
+            default y
+            help
+                实际电路为 1kΩ + NPN/NMOS 反相开漏：
+                逻辑占空比 d% 时 GPIO 输出 (100-d)% 高电平，
+                经反相后风扇 PWM 线上仍是 d% 高电平。
+
+                n = 直连 / 同相驱动。
+    endmenu
+
+    menu "Tach input"
+
+        config COOLER_TACH_CH0_EN
+            bool "启用 CH0 TACH 测速"
+            default y
+
+        config COOLER_TACH_CH1_EN
+            bool "启用 CH1 TACH 测速"
+            default y
+
+        config COOLER_TACH_PPR
+            int "每转脉冲数 (pulses per revolution)"
+            range 1 8
+            default 2
+
+        config COOLER_TACH_ABSENT_DUTY
+            int "判定「未接测速」所需的最低占空比 (%)"
+            range 1 100
+            default 10
+
+        config COOLER_TACH_ABSENT_MS
+            int "判定「未接测速」的持续时间 (ms)"
+            range 100 60000
+            default 3000
+
+        config COOLER_TACH_GLITCH_NS
+            int "PCNT 硬件毛刺滤波 (ns，仅 S3)"
+            depends on IDF_TARGET_ESP32S3
+            range 0 100000
+            default 500
+    endmenu
+
+    menu "NTC water temperature (WATER)"
+
+        depends on NODE_ROLE_WATER
+
+        config COOLER_NTC_EN
+            bool "启用 NTC 水温采样"
+            default y
+            help
+                n: 不采样，遥测 temp_x10 恒为 -32768，永不因水温触发故障。
+                y: 采样 10K B3950；开路 / 短路 / 越界 / 水温 > 55℃ 进入 FAULT_SAFE。
+
+        config COOLER_NTC_BETA
+            int "NTC B 值"
+            range 1000 10000
+            default 3950
+
+        config COOLER_NTC_R25_OHM
+            int "NTC 25℃ 阻值 (Ω)"
+            range 100 1000000
+            default 10000
+
+        config COOLER_NTC_R_SERIES_OHM
+            int "上拉分压电阻 (Ω)"
+            range 100 1000000
+            default 10000
+
+        config COOLER_NTC_VREF_MV
+            int "分压参考电压 (mV)"
+            range 1000 3600
+            default 3300
+
+        config COOLER_NTC_OPEN_MV
+            int "开路判定阈值 (mV)"
+            range 100 3500
+            default 3050
+            help
+                采样值高于该阈值视为 NTC 未接 / 断线。
+                B3950 10K 分压下 -25℃ 约 3.1V，而水冷场景不会低于 0℃。
+
+        config COOLER_NTC_SHORT_MV
+            int "短路判定阈值 (mV)"
+            range 0 1000
+            default 20
+
+        config COOLER_NTC_MIN_X10
+            int "允许最低温度 (0.1℃)"
+            range -400 0
+            default -200
+
+        config COOLER_NTC_MAX_X10
+            int "允许最高温度 (0.1℃)"
+            range 500 1500
+            default 1250
+    endmenu
+
+    menu "Safety & control"
+
+        config COOLER_HEARTBEAT_TTL_SEC
+            int "心跳超时默认值 (s，SET_OUTPUT.ttl_sec=0 时使用)"
+            range 1 60
+            default 10
+
+        config COOLER_WATER_PUMP_MIN_DUTY
+            int "水泵最低占空比 (%)"
+            depends on NODE_ROLE_WATER
+            range 45 100
+            default 45
+
+        config COOLER_WATER_PUMP_FALLBACK_DUTY
+            int "水泵心跳超时占空比 (%)"
+            depends on NODE_ROLE_WATER
+            range 45 100
+            default 70
+
+        config COOLER_WATER_RAD_NO_NTC_DUTY
+            int "冷排扇无 NTC 时占空比 (%)"
+            depends on NODE_ROLE_WATER
+            range 55 100
+            default 55
+
+        config COOLER_WATER_RAD_LOOP_MIN_DUTY
+            int "本地 NTC 闭环最低占空比 (%)"
+            depends on NODE_ROLE_WATER
+            range 20 100
+            default 30
+            help
+                心跳超时后冷排扇按水温闭环时的下限，避免风扇停转。
+
+        config COOLER_BLOWER_FALLBACK_DUTY
+            int "压风心跳超时占空比 (%)"
+            depends on NODE_ROLE_BLOWER
+            range 45 100
+            default 45
+
+        config COOLER_STALL_DUTY_PCT
+            int "堵转判定的最低占空比 (%)"
+            range 30 90
+            default 30
+
+        config COOLER_STALL_TIMEOUT_MS
+            int "堵转持续判定时间 (ms)"
+            range 1000 10000
+            default 3000
+
+        config COOLER_WATER_FAULT_X10
+            int "水温故障阈值 (0.1℃)"
+            depends on NODE_ROLE_WATER
+            range 400 1250
+            default 550
+
+        config COOLER_WATER_FAULT_CLEAR_X10
+            int "水温故障迟滞清除阈值 (0.1℃)"
+            depends on NODE_ROLE_WATER
+            range 300 1240
+            default 500
+
+        config COOLER_MANUAL_TEST_PUMP_CLAMP
+            bool "MANUAL_TEST 也强制水泵最低占空比"
+            depends on NODE_ROLE_WATER
+            default y if COOLER_LINK_UDP
+            default n
+            help
+                n: 严格按协议，MANUAL_TEST 不做水泵 45% 硬钳位（台架可测 0%）。
+                y: 任何模式下水泵都不低于 COOLER_WATER_PUMP_MIN_DUTY。
+
+        config COOLER_SENSOR_ABSENT_OK
+            bool "允许传感器未接（开机自动识别为未接，不报警）"
+            default y
+            help
+                y: 使能的 Tach/NTC 若开机后从未读到有效信号，视为「未接」：
+                   上报 0xFFFF / -32768 且不触发故障；一旦读到过有效信号后丢失，才按故障处理。
+                n: 严格模式，使能了就必须接上，否则按故障处理（会进入 FAULT_SAFE）。
+
+        config COOLER_CONTROL_TICK_MS
+            int "控制任务周期 (ms)"
+            range 20 500
+            default 100
+
+        config COOLER_TELEMETRY_PERIOD_MS
+            int "遥测上报周期 (ms)"
+            range 200 5000
+            default 1000
+    endmenu
+
+    menu "Bench self-test"
+
+        config COOLER_BENCH_SELFTEST
+            bool "台架自检模式（不接外设也能验 HAL）"
+            default n
+            help
+                开启后 app_main 进入自检循环：两路占空比 0/25/50/75/100% 阶梯输出，
+                每档结束打印测速脉冲、RPM 与 NTC 毫伏值；可选 Tach 仿真输出。
+
+        config COOLER_BENCH_SWEEP_PERIOD_MS
+            int "每档持续时间 (ms)"
+            depends on COOLER_BENCH_SELFTEST
+            range 500 60000
+            default 5000
+
+        config COOLER_BENCH_TACH_SIM_GPIO
+            int "Tach 仿真输出 GPIO (-1 = 关闭)"
+            depends on COOLER_BENCH_SELFTEST
+            range -1 48 if IDF_TARGET_ESP32S3
+            range -1 21 if IDF_TARGET_ESP32C3
+            default -1
+            help
+                设成空闲 GPIO 后，固件在该脚输出方波模拟风扇 Tach；
+                跳线接到 CH0/CH1 TACH 即可验证 PCNT（S3）/ GPIO ISR（C3）。
+
+        config COOLER_BENCH_TACH_SIM_HZ
+            int "Tach 仿真频率 (Hz)"
+            depends on COOLER_BENCH_SELFTEST
+            range 1 1000
+            default 120
+            help
+                2 脉冲/转时 RPM = Hz × 30；120 Hz 对应 3600 RPM。
+    endmenu
+
+    menu "Link"
+
+        config COOLER_LINK_USB_JTAG
+            bool "USB-Serial-JTAG 二进制链路"
+            default y
+
+        config COOLER_LINK_UART
+            bool "UART 二进制链路（无原生 USB 的板子）"
+            depends on IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32C3
+            default n
+            help
+                使用 UART 发送同一套二进制帧，适合只有 CH340/UART 桥的 C3 板。
+                开启后该 UART 口被协议独占：必须把控制台关掉或移走
+                （建议 CONFIG_ESP_CONSOLE_NONE=y），否则日志会混进帧流。
+
+        if COOLER_LINK_UART
+
+            config COOLER_UART_PORT
+                int "UART 端口 (0/1/2)"
+                range 0 2
+                default 0
+
+            config COOLER_UART_BAUD
+                int "UART 波特率"
+                range 9600 3000000
+                default 115200
+
+            config COOLER_UART_TX_GPIO
+                int "UART TX GPIO"
+                range 0 48
+                default 43 if IDF_TARGET_ESP32S3
+                default 21 if IDF_TARGET_ESP32C3
+
+            config COOLER_UART_RX_GPIO
+                int "UART RX GPIO"
+                range 0 48
+                default 44 if IDF_TARGET_ESP32S3
+                default 20 if IDF_TARGET_ESP32C3
+
+        endif
+
+        config COOLER_LINK_UDP
+            bool "Wi-Fi UDP 链路"
+            depends on IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32C3
+            default n
+            help
+                与 USB 使用同一套二进制帧。UDP 无连接、无加密，
+                仅建议在可信内网使用；开启后固件体积会明显增加；Wi-Fi 在独立任务里异步连接，不阻塞控制任务启动。
+
+        if COOLER_LINK_UDP
+
+            config COOLER_UDP_WIFI_SSID
+                string "Wi-Fi SSID"
+
+            config COOLER_UDP_WIFI_PASSWORD
+                string "Wi-Fi 密码"
+
+            config COOLER_UDP_PORT
+                int "UDP 监听端口"
+                range 1 65535
+                default 9000
+
+        endif
+
+        config COOLER_LOG_HOST_ALIVE_SEC
+            int "最近收到主机帧的活跃窗口 (s)"
+            range 5 120
+            default 30
+            help
+                只在该窗口内发送遥测，避免 USB 未连接时把 TX FIFO 堵死。
+    endmenu
+endmenu

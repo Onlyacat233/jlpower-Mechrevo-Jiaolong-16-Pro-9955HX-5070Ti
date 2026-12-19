@@ -158,6 +158,7 @@ class State:
     profile: str = ""
     applied: bool = True
     ppt_modified: bool = False
+    vf_modified: bool = False
     auto: bool = True
     ac_online: bool | None = None
     mux_actual: str = "unknown"

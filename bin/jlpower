@@ -36,7 +36,7 @@ _bootstrap()
 from jlpower.client import Client, DaemonUnavailable  # noqa: E402
 from jlpower import display as jl_display  # noqa: E402
 
-SHORTCUTS = ("game", "ai", "office", "battery", "silent", "present")
+SHORTCUTS = ("game", "ai", "office", "battery", "silent", "present", "dorm", "dorm_game", "unlimited")
 MUX_LABEL = {"direct": "独显直连", "hybrid": "混合模式(核显出图)", "unknown": "未知"}
 
 
@@ -84,13 +84,25 @@ def print_status(st: dict, as_json: bool) -> None:
         print(f"dGPU     休眠中 ({dg.get('power_state') or st.get('dgpu_power_state')})")
     else:
         print(f"dGPU     {dg.get('name', '?')}  {dg.get('power_w', '?')}W / 当前上限 {dg.get('limit_w', '?')}W（最大 {dg.get('max_limit_w', '?')}W）  {dg.get('temp_c', '?')}℃  {st.get('dgpu_power_state')}")
+    ig = st.get("igpu") or {}
+    if ig:
+        ig_p = f"{ig['power_w']:.2f}W" if ig.get("power_w") is not None else "?W"
+        ig_f = f"  {ig['sclk_mhz']}MHz" if ig.get("sclk_mhz") is not None else ""
+        ig_t = f"  {ig['temp_c']}℃" if ig.get("temp_c") is not None else ""
+        ig_b = f"  忙碌 {ig['busy_pct']}%" if ig.get("busy_pct") is not None else ""
+        print(f"iGPU     {ig_p}{ig_f}{ig_t}{ig_b}")
     print(f"CPU      {cpu.get('cur_mhz', '?')}MHz  上限 {cpu.get('scaling_max_mhz', '?')}MHz  "
           f"boost={cpu.get('boost')}  EPP={','.join(cpu.get('epp') or [])}")
     t = "  ".join(f"{k}={v}℃" for k, v in therm.items())
-    f = "  ".join(f"{k}={v}" for k, v in fans.items() if k.startswith("cpu") or k.startswith("gpu"))
+    f = "  ".join(f"{k}={v} RPM" for k, v in fans.items() if k.startswith("cpu") or k.startswith("gpu"))
     if t:
         print(f"温度     {t}")
     if f:
+        fm = st.get("fan_manual")
+        if isinstance(fm, dict) and fm.get("fan_mode") != "auto":
+            ftag = (f"曲线:{fm.get('preset')}" if fm.get("fan_mode") == "curve"
+                    else f"直控 {fm.get('target_cpu')}/{fm.get('target_gpu')}/200")
+            f = f"{f}  [{ftag}]"
         print(f"风扇     {f}")
     mode = ec.get("mode") or {}
     owner = "物理键" if ec.get("perf_owner") == "key" else "软件"
@@ -99,6 +111,14 @@ def print_status(st: dict, as_json: bool) -> None:
     else:
         print(f"EC       {'可用' if ec.get('available') else '不可用: ' + str(ec.get('error'))}")
     print(f"ctgp     {st.get('ctgp_path') or '无 sysfs 通道'}")
+    kbd = st.get("kbd") or {}
+    if kbd.get("available"):
+        rgb = kbd.get("rgb") or []
+        rgb_s = f"  RGB({','.join(str(c) for c in rgb)})" if len(rgb) == 3 else ""
+        print(f"键盘灯   亮度 {kbd.get('brightness')}/{kbd.get('max_brightness')}{rgb_s}")
+    blim = st.get("battery_limit") or {}
+    if blim.get("available") and blim.get("limit_pct"):
+        print(f"电池限充 {blim['limit_pct']}%  (gate=0x{blim['gate_status']:02X})" if blim.get("gate_status") is not None else f"电池限充 {blim['limit_pct']}%")
 
 
 def _fmt_ec_mode(mode: dict | None) -> str:
@@ -282,40 +302,77 @@ def cmd_history(args) -> int:
 
 
 def cmd_fan(cli, args) -> int:
-    v = str(args.value).strip().lower()
+    tokens = list(args.value or []) if isinstance(args.value, list) else ([args.value] if args.value else [])
+    head = str(tokens[0]).strip().lower() if tokens else "show"
     st = cli.status()
     fan = st.get("fans") or {}
     ec = st.get("ec") or {}
-    mode = (ec.get("mode") or {})
-    if v in ("show", ""):
+    mode = ec.get("mode") or {}
+    fm = st.get("fan_manual") or {}
+    if head in ("show", ""):
         print(f"EC 档位   {_fmt_ec_mode(mode)}")
         print(f"CPU 风扇  {fan.get('cpu', '—')} RPM   挡位 {fan.get('level_cpu', '—')}")
         print(f"GPU 风扇  {fan.get('gpu', '—')} RPM   挡位 {fan.get('level_gpu', '—')}")
+        if isinstance(fm, dict) and fm.get("fan_mode") in ("curve", "fixed"):
+            kind = f"自定义曲线 ({fm.get('preset')})" if fm["fan_mode"] == "curve" else "固定 PWM"
+            print(f"软件控扇  {kind}   目标 CPU={fm.get('target_cpu')}/200 GPU={fm.get('target_gpu')}/200")
+            if fm.get("points_cpu"):
+                pts = " ".join(f"{int(t)}℃→{int(p)}" for t, p in fm["points_cpu"])
+                print(f"曲线点    {pts}")
+        else:
+            print("软件控扇  EC 原厂自动")
         print(f"温度      Tctl {st.get('thermals', {}).get('cpu_Tctl', '—')}℃")
         print()
-        print("用法: jlpower fan quiet | normal | max | auto")
-        print("  quiet   办公档 + 静音位（约 3100 RPM）")
-        print("  normal  均衡档（约 3700 RPM）")
-        print("  max     狂暴档（约 4600 RPM，同时提高独显 TGP）")
-        print("  auto    静音位复位，性能档交还物理键")
-        print("  切换后约 15~20 秒风扇才稳定（惯性大）")
+        print("用法: jlpower fan <命令>")
+        print("  curve [quiet|balanced|cool|JSON]  启用连续温控曲线（0-200 PWM，不屏蔽物理键）")
+        print("  <0..200> | <0..100%> [GPU]        直设双风扇 PWM（如 70 / 50% / 70 90，0=停转）")
+        print("  quiet | normal | max              切换 EC 原厂曲线档（约 3100/3700/4600 RPM）")
+        print("  auto                              退出自定义曲线/定速，交还 EC 自动")
         return 0
-    if v == "auto":
+    if head == "auto":
         res = cli.set_fan("auto")
         if not res.get("ok"):
             print(f"✗ 操作失败：{res.get('error') or res}", file=sys.stderr)
             return 1
-        print(res.get("detail") or "风扇静音位已复位（按一次物理键恢复性能档同步）")
+        print(res.get("detail") or "已恢复 EC 自动风扇（按一次物理键恢复性能档同步）")
         return 0
-    if v not in ("quiet", "normal", "max"):
-        print("参数错误：quiet | normal | max | auto | show", file=sys.stderr)
+    if head == "curve":
+        spec = "curve" if len(tokens) == 1 else f"curve:{' '.join(tokens[1:]).strip()}"
+        res = cli.set_fan(spec)
+        if not res.get("ok"):
+            print(f"✗ 启动曲线失败：{res.get('error') or res}", file=sys.stderr)
+            return 1
+        info = res.get("fan_manual") or {}
+        print(f"✓ 已启用风扇曲线 [{info.get('preset', spec)}]（当前目标 CPU={info.get('target_cpu')}/200 GPU={info.get('target_gpu')}/200）")
+        print("  按物理性能键或执行 `jlpower fan auto` 即可交还 EC 自动控制")
+        return 0
+    if head == "pwm" and len(tokens) >= 2:
+        spec = "pwm:" + ",".join(tokens[1:3])
+        res = cli.set_fan(spec)
+        if not res.get("ok"):
+            print(f"✗ 设置失败：{res.get('error') or res}", file=sys.stderr)
+            return 1
+        info = res.get("fan_manual") or {}
+        print(f"✓ 已设定固定风扇 PWM：CPU={info.get('target_cpu')}/200 GPU={info.get('target_gpu')}/200")
+        return 0
+    if head.endswith("%") or head.isdigit():
+        spec = "pwm:" + ",".join(tokens[:2])
+        res = cli.set_fan(spec)
+        if not res.get("ok"):
+            print(f"✗ 设置失败：{res.get('error') or res}", file=sys.stderr)
+            return 1
+        info = res.get("fan_manual") or {}
+        print(f"✓ 已设定固定风扇 PWM：CPU={info.get('target_cpu')}/200 GPU={info.get('target_gpu')}/200")
+        return 0
+    if head not in ("quiet", "normal", "max"):
+        print("参数错误：curve | <0..200> | <0..100%> | quiet | normal | max | auto | show", file=sys.stderr)
         return 2
-    res = cli.set_fan(v)
+    res = cli.set_fan(head)
     if not res.get("ok"):
         print(f"✗ 切换失败：{res.get('error') or res}", file=sys.stderr)
         return 1
-    rpm = {"quiet": 3100, "normal": 3700, "max": 4600}[v]
-    print(f"风扇已切到 {v} 档（约 {rpm} RPM），15~20 秒后稳定")
+    rpm = {"quiet": 3100, "normal": 3700, "max": 4600}[head]
+    print(f"风扇已切到 {head} 档（约 {rpm} RPM），15~20 秒后稳定")
     print("注意：这会覆盖物理键档位，按一次物理键即可恢复同步")
     return 0
 
@@ -396,9 +453,9 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="跳过交互确认")
     sub.add_parser("reload", help="重新加载配置")
     sub.add_parser("selftest", help="一键自检所有通道")
-    p_fan = sub.add_parser("fan", help="手动风扇控制")
-    p_fan.add_argument("value", nargs="?", default="show",
-                       help="quiet | normal | max | auto | show")
+    p_fan = sub.add_parser("fan", help="手动风扇与温控曲线")
+    p_fan.add_argument("value", nargs="*", default=[],
+                       help="curve [quiet|balanced|cool] | <0-200|0-100%%> | quiet | normal | max | auto | show")
     p_hist = sub.add_parser("history", help="查看功耗/温度历史")
     p_hist.add_argument("--hours", type=int, default=24, help="只看最近 N 小时")
     p_hist.add_argument("--tail", type=int, default=20, help="打印最后 N 条")
@@ -410,6 +467,19 @@ def main(argv: list[str] | None = None) -> int:
     p_mux = sub.add_parser("mux", help="显卡模式 direct/hybrid/restore/status")
     p_mux.add_argument("mode", nargs="?", default="status")
     p_mux.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="跳过交互确认")
+
+    p_kbd = sub.add_parser("kbd", help="键盘背光 <0-4|off|status|rgb R G B>")
+    p_kbd.add_argument("args", nargs="*", default=["status"])
+
+    p_blim = sub.add_parser("battery-limit", help="硬件电池限充 <0|50-100|status>")
+    p_blim.add_argument("value", nargs="?", default="status")
+
+    p_sw = sub.add_parser("switch", help="EC 辅助开关 <fn_lock|camera_cutoff|ac_recovery|status> [on|off]")
+    p_sw.add_argument("name", nargs="?", default="status")
+    p_sw.add_argument("state", nargs="?", default="")
+
+    p_smu = sub.add_parser("smu", help="AMD SMU: co | shaper <min|low|med|high|max|clear> [lo] [med] [hi]")
+    p_smu.add_argument("args", nargs="*", default=["co"])
 
     for s in SHORTCUTS:
         sub.add_parser(s, help=f"切到 {s} 档")
@@ -478,6 +548,69 @@ def dispatch(cli: Client, args) -> int:
         res = cli.reload()
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
+    if args.cmd == "kbd":
+        vals = args.args or ["status"]
+        if vals[0] == "status":
+            print(json.dumps((cli.status() or {}).get("kbd") or {}, ensure_ascii=False))
+            return 0
+        payload = {}
+        if vals[0] == "off":
+            payload["brightness"] = 0
+        elif vals[0] == "rgb" and len(vals) >= 4:
+            payload["rgb"] = [int(vals[1]), int(vals[2]), int(vals[3])]
+        elif vals[0].isdigit():
+            payload["brightness"] = int(vals[0])
+            if len(vals) >= 4:
+                payload["rgb"] = [int(vals[1]), int(vals[2]), int(vals[3])]
+        else:
+            print("用法: jlpower kbd <0-4|off|status|rgb R G B>", file=sys.stderr)
+            return 2
+        res = cli.set_kbd(json.dumps(payload))
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "battery-limit":
+        v = str(args.value).strip().lower()
+        if v == "status":
+            print(json.dumps((cli.status() or {}).get("battery_limit") or {}, ensure_ascii=False))
+            return 0
+        if v in ("off", "clear"):
+            v = "0"
+        if not v.isdigit():
+            print("用法: jlpower battery-limit <0|50-100|off|status>", file=sys.stderr)
+            return 2
+        res = cli.set_battery_limit(int(v))
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "switch":
+        if args.name == "status":
+            print(json.dumps((cli.status() or {}).get("aux_switches") or {}, ensure_ascii=False))
+            return 0
+        if args.state.lower() not in ("on", "off", "1", "0", "true", "false"):
+            print("用法: jlpower switch <fn_lock|camera_cutoff|ac_recovery|status> <on|off>", file=sys.stderr)
+            return 2
+        res = cli.set_aux_switch(f"{args.name}:{args.state.lower()}")
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "smu":
+        vals = args.args or ["co"]
+        if vals[0] == "co":
+            print(json.dumps(cli.smu_co(), ensure_ascii=False))
+            return 0
+        if vals[0] == "shaper":
+            if len(vals) >= 2 and vals[1] == "clear":
+                res = cli.set_curve_shaper("clear")
+                print(json.dumps(res, ensure_ascii=False))
+                return 0 if res.get("ok") else 1
+            if len(vals) >= 3:
+                tier = vals[1]
+                lo = int(vals[2])
+                md = int(vals[3]) if len(vals) >= 4 else lo
+                hi = int(vals[4]) if len(vals) >= 5 else md
+                res = cli.set_curve_shaper(json.dumps({tier: [lo, md, hi]}))
+                print(json.dumps(res, ensure_ascii=False))
+                return 0 if res.get("ok") else 1
+        print("用法: jlpower smu co | jlpower smu shaper <tier> <low> [med] [high] | clear", file=sys.stderr)
+        return 2
 
     name = args.name if args.cmd == "profile" else args.cmd
     res = cli.set_profile(name)

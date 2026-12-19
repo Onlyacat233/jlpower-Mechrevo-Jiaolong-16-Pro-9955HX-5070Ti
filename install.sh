@@ -4,6 +4,7 @@
 #   sudo ./install.sh            安装（幂等，可重复跑）
 #   sudo ./install.sh --no-start  装完不启动 daemon（先跑 probe 更安全）
 #   sudo ./install.sh --dry-run  只看要做什么
+#   sudo ./install.sh --with-gui  同时安装 jlpower-gui 控制面板与 .desktop 快捷方式
 #   sudo ./install.sh --uninstall 卸载（保留 /etc/jlpower 配置）
 #   sudo ./install.sh --uninstall --purge  彻底卸载（连配置/状态/日志一起删）
 #
@@ -26,17 +27,19 @@ DRY=0
 PURGE=0
 UNINSTALL=0
 NOSTART=0
+WITH_GUI=0
 MODE=""
 
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY=1 ;;
+    --with-gui|--gui) WITH_GUI=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --purge) PURGE=1 ;;
     --no-start) NOSTART=1 ;;
     --disable) MODE=disable ;;
     --enable)  MODE=enable ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "未知参数 $a" >&2; exit 2 ;;
   esac
 done
@@ -107,15 +110,18 @@ if [ "$UNINSTALL" = 1 ]; then
   # 托盘与转发器是用户会话里的普通进程，systemctl 管不到，要单独杀
   run pkill -f '/usr/local/bin/jlpower-user' 2>/dev/null || true
   run pkill -f 'jlpower-tray' 2>/dev/null || true
+  run pkill -f '/usr/local/bin/jlpower-gui' 2>/dev/null || true
   run rm -f "$UNIT" "$PCIEHP_UNIT" "$DBUS"
   run rm -rf "$PREFIX_LIB" "$KWIN"
+  run rm -f /usr/share/applications/jlpower-gui.desktop
   run sh -c "rm -f /usr/share/fish/vendor_completions.d/jlpower*.fish"
   run sh -c "rm -f /usr/share/bash-completion/completions/jlpower*"
   run sh -c "rm -f /usr/share/zsh/site-functions/_jlpower*"
   run rm -f "$PREFIX_BIN/jlpower" "$PREFIX_BIN/jlpowerd" "$PREFIX_BIN/jlpower-probe" \
     "$PREFIX_BIN/jlpower-tune" "$PREFIX_BIN/jlpower-user" "$PREFIX_BIN/jlpower-powerstat" \
     "$PREFIX_BIN/jlpower-top" "$PREFIX_BIN/jlpower-rescue" "$PREFIX_BIN/jlpower-kwin-reset" \
-    "$PREFIX_BIN/jlpower-pciehp" "$PREFIX_BIN/jlpower-acpi-patch"
+    "$PREFIX_BIN/jlpower-pciehp" "$PREFIX_BIN/jlpower-acpi-patch" "$PREFIX_BIN/jlpower-vf" \
+    "$PREFIX_BIN/jlpower-gui"
   run rm -f /usr/lib/systemd/system-sleep/50-jlpower-resume.sh
   run rm -f /etc/udev/rules.d/61-jlpower-autosuspend.rules /etc/udev/rules.d/80-nvidia-pm.rules
   run rm -f /etc/sysctl.d/99-jlpower-power.conf
@@ -237,12 +243,48 @@ run find "$PREFIX_LIB" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null
 run install -m 755 "$SRC/bin/jlpower" "$SRC/bin/jlpowerd" "$SRC/bin/jlpower-probe" \
     "$SRC/bin/jlpower-tune" "$SRC/bin/jlpower-user" "$SRC/bin/jlpower-powerstat" \
     "$SRC/bin/jlpower-top" "$SRC/bin/jlpower-rescue" \
-    "$SRC/bin/jlpower-kwin-reset" "$SRC/bin/jlpower-pciehp" "$SRC/bin/jlpower-acpi-patch" "$PREFIX_BIN/"
+    "$SRC/bin/jlpower-kwin-reset" "$SRC/bin/jlpower-pciehp" "$SRC/bin/jlpower-acpi-patch" "$SRC/bin/jlpower-vf" "$PREFIX_BIN/"
 # cp -r 会保留源文件模式；仓库里可能是 600，会让普通用户读不到库
 run chmod -R a+rX "$PREFIX_LIB"
 run rm -rf "$PREFIX_LIB/tray"
 run cp -r "$SRC/tray" "$PREFIX_LIB/"
 run chmod 755 "$PREFIX_LIB/tray/jlpower-tray"
+if [ "$WITH_GUI" = 1 ]; then
+  say "安装 jlpower-gui 控制面板"
+  if [ -d "$SRC/gui/jlpower_gui" ] && [ -f "$SRC/bin/jlpower-gui" ]; then
+    run install -d "$PREFIX_LIB/gui" /usr/share/applications
+    run rm -rf "$PREFIX_LIB/gui/jlpower_gui"
+    run cp -r "$SRC/gui/jlpower_gui" "$PREFIX_LIB/gui/"
+    run find "$PREFIX_LIB/gui" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+    run chmod -R a+rX "$PREFIX_LIB/gui"
+    run install -m 755 "$SRC/bin/jlpower-gui" "$PREFIX_BIN/"
+    if python3 -c 'import PySide6, pyqtgraph' >/dev/null 2>&1; then
+      echo "   依赖检查通过（PySide6 + PyQtGraph）"
+    else
+      warn "未检测到 PySide6 / PyQtGraph，jlpower-gui 暂时无法启动"
+      warn "  安装：sudo pacman -S --needed pyside6 python-pyqtgraph"
+    fi
+    if [ "$DRY" = 0 ]; then
+      cat > /usr/share/applications/jlpower-gui.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=jlpower 控制面板
+Comment=蛟龙 16 Pro 性能调优与散热控制中心
+Exec=$PREFIX_BIN/jlpower-gui
+Icon=preferences-system-power-management
+Terminal=false
+Categories=System;Settings;Utility;
+Keywords=jlpower;power;profile;fan;gpu;cpu;
+StartupNotify=true
+EOF
+      chmod 644 /usr/share/applications/jlpower-gui.desktop
+    else
+      printf '   %s写入 /usr/share/applications/jlpower-gui.desktop%s\n' "$C_DIM" "$C_OFF"
+    fi
+  else
+    warn "未找到 gui/jlpower_gui 或 bin/jlpower-gui，跳过 GUI 安装"
+  fi
+fi
 run cp -r "$SRC/docs/." "$DOC/" 2>/dev/null || true
 run install -m 644 "$SRC/README.md" "$DOC/README.md"
 run chmod -R a+rX "$DOC"
@@ -373,3 +415,6 @@ MUX 切换记得重启才生效：jlpower mux hybrid
 配置文件：$ETC（改完 jlpower reload）
 日志：journalctl -u jlpowerd -f
 EOF
+if [ "$WITH_GUI" = 1 ]; then
+  echo "图形界面：jlpower-gui（或应用菜单中的「jlpower 控制面板」）"
+fi

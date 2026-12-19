@@ -30,6 +30,9 @@ _JLPOWER_TO_PPD = {
     "silent": "power-saver",
     "office": "balanced",
     "present": "balanced",
+    "dorm": "power-saver",
+    "dorm_game": "balanced",
+    "unlimited": "performance",
     "game": "performance",
     "ai": "performance",
 }

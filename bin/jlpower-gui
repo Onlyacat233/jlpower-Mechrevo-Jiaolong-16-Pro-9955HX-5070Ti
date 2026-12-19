@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""jlpower-gui —— 蛟龙控制面板启动器（PySide6 + PyQtGraph）。
+
+自动把仓库的 ``lib/`` 与 ``gui/``（或系统安装路径）加入 ``sys.path``。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+
+
+def _bootstrap() -> None:
+    here = os.path.dirname(os.path.realpath(__file__))
+    root = os.path.abspath(os.path.join(here, ".."))
+    for cand in (
+        os.environ.get("JLPOWER_LIB"),
+        os.path.join(root, "lib"),
+        "/usr/lib/jlpower",
+    ):
+        if cand and os.path.isdir(os.path.join(cand, "jlpower")):
+            if cand not in sys.path:
+                sys.path.insert(0, os.path.abspath(cand))
+            break
+    for cand in (
+        os.environ.get("JLPOWER_GUI"),
+        os.path.join(root, "gui"),
+        os.path.join("/usr/lib/jlpower", "gui"),
+        "/usr/lib/jlpower",
+    ):
+        if cand and os.path.isdir(os.path.join(cand, "jlpower_gui")):
+            if cand not in sys.path:
+                sys.path.insert(0, os.path.abspath(cand))
+            break
+
+
+def _check_deps() -> bool:
+    missing = [
+        name
+        for name in ("PySide6", "pyqtgraph")
+        if importlib.util.find_spec(name) is None
+    ]
+    if not missing:
+        return True
+    print("jlpower-gui: 缺少依赖: " + ", ".join(missing), file=sys.stderr)
+    print(
+        "  Arch Linux: sudo pacman -S --needed pyside6 python-pyqtgraph",
+        file=sys.stderr,
+    )
+    return False
+
+
+def main() -> int:
+    _bootstrap()
+    if not _check_deps():
+        return 1
+    from jlpower_gui.app import main as app_main
+
+    return int(app_main(sys.argv) or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

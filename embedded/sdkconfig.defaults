@@ -1,0 +1,20 @@
+# ============================================================================
+# 所有角色 / 目标共用的默认配置（可被 roles/*.defaults 与 menuconfig 覆盖）
+# ============================================================================
+
+# 日志走 UART0；USB-Serial-JTAG 专供二进制协议，不承担控制台职责。
+# 否则 CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG 会占用 USJ，驱动无法安装。
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+CONFIG_LOG_COLORS=n
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# 控制任务卡死 → panic 复位 → 上电安全占空比（水泵 70% / 压风 45%）
+# 注意：只开 ESP_TASK_WDT_EN 而不开 PANIC 时，超时只打印 backtrace，不会复位。
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=5
+CONFIG_ESP_TASK_WDT_PANIC=y
+
+# 体积优先，固件很小
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

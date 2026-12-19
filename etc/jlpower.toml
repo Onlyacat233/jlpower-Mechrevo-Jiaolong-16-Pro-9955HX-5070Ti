@@ -40,6 +40,7 @@ acpi_call  = "/proc/acpi/call"
 # 命名空间路径由 `jlpower probe` 自动发现，这里写默认猜测值
 read_method  = '\_SB.INOU.ECRR'
 write_method = '\_SB.INOU.ECRW'
+wmi_method   = '\_SB.AMW0.WMBC'
 
 # —— 寄存器表（N.1.15+ 实机复核）——
 reg_perf_mode   = 0x0751   # 性能模式（物理键实测：办公 A0 / 均衡 20 / 狂暴 30）
@@ -99,6 +100,8 @@ hybrid   = 0x00
 co_owner   = "os"
 boost_path = "/sys/devices/system/cpu/cpufreq/boost"
 ryzenadj   = "ryzenadj"     # AUR ryzenadj；缺失则跳过 PPT 调节
+# 从限功档（game/ai/battery/silent）切回 office/present/restore 时自动恢复 CPU 功耗墙，避免 55W 等低限滞留到重启
+default_ppt = { stapm = 125, fast = 145, slow = 135, tctl = 94 }
 
 [gpu]
 powerd_service = "nvidia-powerd.service"
@@ -108,7 +111,28 @@ ctgp_max = 60
 # 这个寄存器的语义/单位/启用位都没有驱动确认，默认 false（跳过，不猜）。
 ec_fallback = false
 
+[fan]
+# 自定义风扇曲线（经 0x0751 bit6 + WMI 0x1804/0x1809，不碰 0x0741 bit0，保留物理按键）
+# 默认关闭以保持原厂 EC 自动温控；需要开机自动启用可改为 true，或运行 `jlpower fan curve`
+auto_curve    = false
+default_curve = "balanced"   # quiet (低温停转) | balanced | cool
+interval_ms   = 1500
+hysteresis_c  = 4.0          # 零转速停转→重启滞回温差
+min_pwm       = 40           # 运转下限 (0-200 刻度；实测 40 ≈ 1370 RPM)
+spinup_kick   = 60           # 从 0 启动时的防卡转脉冲 PWM
+spinup_hold_s = 2.0
+max_step      = 15           # 每拍最大 PWM 变化（防啸叫突变）
+critical_c    = 92.0         # 超过此温度强制 200 (100% 满速)
+# 若设 points / gpu_points 则覆盖 default_curve（格式：[[温度℃, PWM(0-200)], ...]）
+# points = [[48, 0], [56, 42], [66, 65], [76, 100], [84, 145], [90, 200]]
+
 [ui]
 # 托盘/CLI 用来提示的对话框
 dialog = "kdialog"
 notify = "notify-send"
+
+[watcher]
+# 前台/运行中进程感知自动切档（仅 auto 且插电时生效）
+enabled = true
+game_profile = "game"
+game_procs = ["GameThread", "steam_app_", "eldenring", "cyberpunk"]

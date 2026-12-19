@@ -48,6 +48,25 @@ XML = f"""<node>
     <method name="Reload">
       <arg type="s" direction="out" name="json"/>
     </method>
+    <method name="SetKbd">
+      <arg type="s" direction="in"  name="spec"/>
+      <arg type="s" direction="out" name="json"/>
+    </method>
+    <method name="SetBatteryLimit">
+      <arg type="i" direction="in"  name="pct"/>
+      <arg type="s" direction="out" name="json"/>
+    </method>
+    <method name="SetAuxSwitch">
+      <arg type="s" direction="in"  name="spec"/>
+      <arg type="s" direction="out" name="json"/>
+    </method>
+    <method name="GetSmuCo">
+      <arg type="s" direction="out" name="json"/>
+    </method>
+    <method name="SetCurveShaper">
+      <arg type="s" direction="in"  name="spec"/>
+      <arg type="s" direction="out" name="json"/>
+    </method>
     <signal name="ProfileChanged">
       <arg type="s" name="json"/>
     </signal>

@@ -218,6 +218,48 @@ def _read_amd_msr_cores() -> tuple[float, dict[int, int]] | None:
         return None
 
 
+_ZENERGY_PROBED = False
+_ZENERGY_PATHS: list[tuple[int, str]] = []
+
+
+def _zenergy_core_paths() -> list[tuple[int, str]]:
+    """缓存 zenergy hwmon 中 Ecore* 通道路径（非 root 亦可读取全核能耗）。"""
+    global _ZENERGY_PROBED
+    if _ZENERGY_PROBED:
+        return _ZENERGY_PATHS
+    _ZENERGY_PROBED = True
+    root = hwmon("zenergy")
+    if not root:
+        return _ZENERGY_PATHS
+    pairs: list[tuple[int, str]] = []
+    for lp in sorted(glob.glob(f"{root}/energy*_label")):
+        lbl = rd(lp) or ""
+        if not lbl.startswith("Ecore"):
+            continue
+        try:
+            idx = int(lbl[5:])
+        except ValueError:
+            continue
+        inp = lp[:-6] + "_input"
+        if os.path.exists(inp):
+            pairs.append((idx, inp))
+    pairs.sort(key=lambda x: x[0])
+    _ZENERGY_PATHS.extend(pairs)
+    return _ZENERGY_PATHS
+
+
+def _read_zenergy_cores() -> dict[int, int] | None:
+    pairs = _zenergy_core_paths()
+    if not pairs:
+        return None
+    out: dict[int, int] = {}
+    for idx, p in pairs:
+        v = num(p)
+        if v is not None:
+            out[idx] = int(v)
+    return out or None
+
+
 class _NvmlUtil(ctypes.Structure):
     _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
 
@@ -555,6 +597,7 @@ def collect(
 
     pkg, core = num(RAPL_PKG), num(RAPL_CORE)
     msr = _read_amd_msr_cores() if include_msr else None
+    zenergy = _read_zenergy_cores() if (include_msr and msr is None) else None
     cpu_w = core_w = soc_w = None
     core_scope = "all"
     if _prev["t"] is not None:
@@ -586,6 +629,19 @@ def collect(
                     core_scope = "all"
                     if cpu_w is not None:
                         soc_w = round(max(0.0, cpu_w - core_w), 2)
+            elif zenergy is not None and _prev.get("zenergy_cores") is not None:
+                prev_z = _prev["zenergy_cores"]
+                z_t = _prev.get("msr_t")
+                dt_z = (now - z_t) if z_t is not None else dt
+                if dt_z > 0:
+                    total_uj = sum(
+                        (zenergy[c] - prev_z[c])
+                        for c in zenergy if c in prev_z and zenergy[c] >= prev_z[c]
+                    )
+                    core_w = round(total_uj / dt_z / 1e6, 2)
+                    core_scope = "all"
+                    if cpu_w is not None:
+                        soc_w = round(max(0.0, cpu_w - core_w), 2)
             elif _prev["core"] is not None and core is not None:
                 dc = core - _prev["core"]
                 if dc < 0:
@@ -607,7 +663,8 @@ def collect(
             core=core if core is not None else _prev["core"],
             msr_cores=msr[1] if msr is not None else _prev["msr_cores"],
             msr_unit=msr[0] if msr is not None else _prev["msr_unit"],
-            msr_t=now if msr is not None else _prev.get("msr_t"),
+            zenergy_cores=zenergy if zenergy is not None else _prev.get("zenergy_cores"),
+            msr_t=now if (msr is not None or zenergy is not None) else _prev.get("msr_t"),
             core_w=core_w if core_w is not None else _prev.get("core_w"),
             soc_w=soc_w if soc_w is not None else _prev.get("soc_w"),
             core_scope=core_scope,
@@ -877,25 +934,45 @@ def _dw(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
+def _clip_dw(text: str, max_cols: int) -> str:
+    """按终端显示列安全截断，防止双宽字符越过盒边框。"""
+    if max_cols <= 0:
+        return ""
+    out: list[str] = []
+    cols = 0
+    for ch in text:
+        w = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if cols + w > max_cols:
+            break
+        out.append(ch)
+        cols += w
+    return "".join(out)
+
+
 def _pad(text: str, width: int) -> str:
     return text + " " * max(0, width - _dw(text))
 
 
-def spark(seq) -> str:
+def spark(seq, max_len: int | None = None) -> str:
     """把一列数值画成 ▁▂▃▄▅▆▇█ 曲线。
 
     数值几乎不变时画中间高度（▄），否则一排满格会让人误以为满载。
     """
-    vals = [v for v in seq if v is not None]
+    items = list(seq)
+    if max_len is not None:
+        if max_len <= 0:
+            return ""
+        items = items[-max_len:]
+    vals = [v for v in items if v is not None]
     if not vals:
         return ""
     mx, mn = max(vals), min(vals)
     if mx - mn < max(1.0, mx * 0.05):
-        return "".join("▄" if v is not None else " " for v in seq)
+        return "".join("▄" if v is not None else " " for v in items)
     span = mx - mn
     return "".join(
         " " if v is None else BLOCKS[min(7, max(0, int((v - mn) / span * 7)))]
-        for v in seq)
+        for v in items)
 
 
 def f(v, d=1, s="") -> str:
@@ -960,7 +1037,9 @@ def _box(scr, y: int, x: int, height: int, width: int, title: str = "", h: int |
         top = "╭" + "─" * (width - 2) + "╮"
         scr.addnstr(y, x, top, width)
         if title:
-            scr.addnstr(y, x + 2, f" {title} ", width - 4, _attr(C_TITLE, True))
+            t_txt = _clip_dw(f" {title} ", max(0, width - 4))
+            if t_txt:
+                scr.addnstr(y, x + 2, t_txt, len(t_txt), _attr(C_TITLE, True))
         for i in range(1, height - 1):
             scr.addnstr(y + i, x, "│", 1)
             scr.addnstr(y + i, x + width - 1, "│", 1)
@@ -971,24 +1050,27 @@ def _box(scr, y: int, x: int, height: int, width: int, title: str = "", h: int |
 
 
 def _put(scr, y: int, x: int, text: str, width: int, attr: int = 0) -> None:
-    """写一行文字，自动裁剪到「屏幕右边框以内」，避免压到 ╮ ╯。"""
+    """写一行文字，按显示列安全裁剪到边界内，避免压到 ╮ │ ╯。"""
     try:
         _h, _w = scr.getmaxyx()
-        avail = max(0, min(width, _w - 2 - x))
-        scr.addnstr(y, x, text, avail, attr)
+        avail = max(0, min(width, _w - 1 - x))
+        clipped = _clip_dw(text, avail)
+        if clipped:
+            scr.addnstr(y, x, clipped, len(clipped), attr)
     except curses.error:
         pass
 
 
-PROFILES = ["game", "ai", "office", "present", "silent", "battery"]
+PROFILES = ["game", "ai", "office", "present", "silent", "battery", "dorm", "dorm_game", "unlimited"]
 PROFILE_LABEL = {"game": "游戏", "ai": "AI", "office": "办公",
-                 "present": "演示", "silent": "静音", "battery": "续航"}
+                 "present": "演示", "silent": "静音", "battery": "续航",
+                 "dorm": "宿舍", "dorm_game": "宿游", "unlimited": "极限"}
 
 
 def _row(scr, y: int, x: int, w: int, *parts) -> None:
-    """按 (相对x, 文本, 颜色) 写一行。"""
+    """按 (相对x, 文本, 颜色) 写一行，自动限制在盒右边框内。"""
     for dx, text, color in parts:
-        _put(scr, y, x + dx, text, w - dx, _attr(color))
+        _put(scr, y, x + dx, text, max(0, w - 1 - dx), _attr(color))
 
 
 def _sec_cpu(scr, y, x, w, s, hist) -> int:
@@ -1033,13 +1115,18 @@ def _sec_gpu(scr, y, x, w, s, hist) -> int:
 def _sec_total(scr, y, x, w, s, hist) -> int:
     _box(scr, y, x, 3, w, "整机")
     src = "电池实测" if s["src"] == "battery" else "分量估算"
+    igpu = f" · 核显 {f(s.get('igpu'),2,'W')}" if s.get("igpu") is not None and w >= 42 else ""
     h_tot = hist["total"]
     _row(scr, y + 1, x, w,
          (2, f"{f(s['total'],1,' W'):>8}", C_VALUE),
-         (12, src, C_DIM),
-         (max(24, w - 22),
+         (12, f"{src}{igpu}", C_DIM),
+         (max(24, w - 12),
           (f"{len(h_tot)} 点" if len(h_tot) > 1 else ""), C_DIM))
     return 3
+
+
+def _fan_val(v) -> str:
+    return str(int(v)) if v is not None else "—"
 
 
 def _sec_thermal(scr, y, x, w, s) -> int:
@@ -1050,7 +1137,9 @@ def _sec_thermal(scr, y, x, w, s) -> int:
              (20, _bar(tl / 95 * 100, 8), _pct_color(tl / 95 * 100, 70, 88))]
     if w >= 70:
         parts.append((30, f"Tccd1 {f(t.get('tccd1'),1,'℃')}", C_LABEL))
-    parts.append((max(46, w - 26), f"风扇 {fan.get('rpm') or '—'}/{fan.get('rpm_gpu') or '—'}", C_LABEL))
+    c_rpm, g_rpm = _fan_val(fan.get("rpm")), _fan_val(fan.get("rpm_gpu"))
+    fan_txt = f"风扇 C:{c_rpm} G:{g_rpm}" if w >= 72 else f"风扇 {c_rpm}/{g_rpm}"
+    parts.append((max(46, w - 26), fan_txt, C_LABEL))
     _row(scr, y + 1, x, w, *parts)
     return 3
 
@@ -1061,10 +1150,11 @@ def _sec_total_thermal(scr, y, x, w, s) -> int:
     _box(scr, y, x, 3, w, "整机 / 温度")
     tl = t.get("tctl") or 0
     col = _pct_color(tl / 95 * 100, 70, 88)
+    igpu = f"  核显 {f(s.get('igpu'),2,'W')}" if s.get("igpu") is not None and w >= 66 else ""
     _row(scr, y + 1, x, w,
          (2, f"{f(s['total'],1,' W'):>8}", C_VALUE),
-         (12, f"Tctl {f(t.get('tctl'),1,'℃')}", col),
-         (max(30, w - 34), f"风扇 {fan.get('rpm') or '—'}/{fan.get('rpm_gpu') or '—'}", C_LABEL))
+         (12, f"Tctl {f(t.get('tctl'),1,'℃')}{igpu}", col),
+         (max(30, w - 26), f"风扇 {_fan_val(fan.get('rpm'))}/{_fan_val(fan.get('rpm_gpu'))}", C_LABEL))
     return 3
 
 
@@ -1106,6 +1196,177 @@ def _sec_io(scr, y, x, w, s) -> int:
     return 4
 
 
+def _span_text(seq) -> str:
+    vals = [v for v in seq if v is not None]
+    return f"▲{max(vals):.0f} ▼{min(vals):.0f}" if len(vals) > 1 else ""
+
+
+def _bat_runtime(b: dict) -> str:
+    if b.get("runtime_h"):
+        return f"续航 {b['runtime_h']:.1f}h"
+    if b.get("to_full_h"):
+        return f"充满 {b['to_full_h']:.1f}h"
+    if b.get("status") == "Full":
+        return "已充满"
+    return "—"
+
+
+def _lr_row(scr, y: int, x: int, w: int, left: str, lcol: int,
+            right: str = "", rcol: int = C_LABEL) -> None:
+    """在盒内写左右两段文字：优先保留右侧完整读数，左侧自动让位，绝不互相覆盖。"""
+    inner = max(0, w - 4)
+    rw = _dw(right)
+    if right and rw + 4 <= inner:
+        rx = w - 2 - rw
+        _put(scr, y, x + 2, left, max(0, rx - 3), _attr(lcol))
+        _put(scr, y, x + rx, right, rw, _attr(rcol))
+    else:
+        _put(scr, y, x + 2, left, inner, _attr(lcol))
+
+
+def _sec_cpu_portrait(scr, y: int, x: int, w: int, s: dict, hist: dict, expanded: bool) -> int:
+    c = s["cpu"]
+    pct = (c["pkg"] or 0) / 95 * 100
+    bar_w = max(6, min(14, w - 28))
+    rows = 5 if expanded else 4
+    _box(scr, y, x, rows, w, "CPU")
+    _row(scr, y + 1, x, w,
+         (2, f"{f(c['pkg'],1,' W'):>7}", C_VALUE),
+         (10, _bar(pct, bar_w), _pct_color(pct, 60, 85)),
+         (11 + bar_w, f" {int(c['mhz']):>5}MHz" + ("" if expanded else f" {'开' if c['boost']=='1' else '关'}"), C_LABEL))
+    core_lbl = "单核" if c.get("core_scope") == "cpu0" else "核心"
+    span = _span_text(hist["cpu"])
+    if expanded:
+        epp_s = (c["epp"] or "—").replace("balance_performance", "bal_perf").replace("balance_power", "bal_pwr")
+        if w < 52 and epp_s == "performance":
+            epp_s = "perf"
+        _lr_row(scr, y + 2, x, w,
+                f"EPP {epp_s} · boost{'开' if c['boost']=='1' else '关'}", C_LABEL,
+                f"{core_lbl} {f(c['core'],1,'W')} SoC {f(c['soc'],1,'W')}", C_VALUE)
+        sp_w = max(8, min(28, w - _dw(span) - 6))
+        _lr_row(scr, y + 3, x, w, spark(hist["cpu"], sp_w), C_BAR, span, C_LABEL)
+    else:
+        right = f"{core_lbl}{f(c['core'],1,'W')} {span}".strip()
+        sp_w = max(8, min(28, w - _dw(right) - 6))
+        _lr_row(scr, y + 2, x, w, spark(hist["cpu"], sp_w), C_BAR, right, C_LABEL)
+    return rows
+
+
+def _sec_gpu_portrait(scr, y: int, x: int, w: int, s: dict, hist: dict, expanded: bool) -> int:
+    dg = s["dgpu"]
+    pct = (dg.get("power") or 0) / 140 * 100
+    bar_w = max(6, min(14, w - 30))
+    rows = 5 if expanded else 4
+    _box(scr, y, x, rows, w, "独显")
+    _row(scr, y + 1, x, w,
+         (2, f"{f(dg.get('power'),1,' W'):>7}", C_VALUE),
+         (10, _bar(pct, bar_w), _pct_color(pct, 40, 70)),
+         (11 + bar_w, f" {f(dg.get('util'),0,'%'):>4} {f(dg.get('temp'),1,'℃')}", C_LABEL))
+    span = _span_text(hist["dgpu"])
+    vram_txt = f"VRAM {int(dg.get('vram_used') or 0)}/{int(dg.get('vram_total') or 0)}M"
+    if w < 52:
+        vram_txt = f"VRAM {(dg.get('vram_used') or 0)/1024:.1f}/{(dg.get('vram_total') or 0)/1024:.1f}G"
+    if expanded:
+        pcie = (f" PCIe{int(dg.get('pcie_gen') or 0)}x{int(dg.get('pcie_width') or 0)}"
+                if dg.get("pcie_gen") and w >= 54 else "")
+        _lr_row(scr, y + 2, x, w,
+                f"{int(dg.get('clock') or 0)}/{int(dg.get('mem') or 0)}MHz{pcie}", C_LABEL,
+                f"TGP {f(dg.get('limit_w'),0)}/{f(dg.get('max_limit_w'),0)}W", C_VALUE)
+        right = f"{vram_txt} {span}".strip()
+        sp_w = max(8, min(28, w - _dw(right) - 6))
+        _lr_row(scr, y + 3, x, w, spark(hist["dgpu"], sp_w), C_WARN, right, C_LABEL)
+    else:
+        right = f"{int(dg.get('clock') or 0)}/{int(dg.get('mem') or 0)} {vram_txt}"
+        sp_w = max(6, min(22, w - _dw(right) - 6))
+        _lr_row(scr, y + 2, x, w, spark(hist["dgpu"], sp_w), C_WARN, right, C_LABEL)
+    return rows
+
+
+def _sec_thermal_portrait(scr, y: int, x: int, w: int, s: dict, expanded: bool) -> int:
+    t, fan = s["temps"], s["fan"]
+    rows = 4 if expanded else 3
+    _box(scr, y, x, rows, w, "温度 / 风扇")
+    tl = t.get("tctl") or 0
+    col = _pct_color(tl / 95 * 100, 70, 88)
+    fan_str = f"风扇 {_fan_val(fan.get('rpm'))}/{_fan_val(fan.get('rpm_gpu'))}"
+    bar_w = max(5, min(10, w - 34))
+    if w >= 46:
+        _lr_row(scr, y + 1, x, w, f"Tctl {f(t.get('tctl'),1,'℃')}  {_bar(tl / 95 * 100, bar_w)}", col, fan_str, C_LABEL)
+    else:
+        _lr_row(scr, y + 1, x, w, f"Tctl {f(t.get('tctl'),1,'℃')}", col, fan_str, C_LABEL)
+    if expanded:
+        fan_lv = (f"挡 {fan['level']}/{fan['level_gpu']}"
+                  if fan.get("level") is not None else f"核显 {f(s.get('igpu'),2,'W')}")
+        _lr_row(scr, y + 2, x, w,
+                f"CCD1 {f(t.get('tccd1'),1,'℃')}  CCD2 {f(t.get('tccd2'),1,'℃')}", C_LABEL,
+                fan_lv, C_LABEL)
+    return rows
+
+
+def _sec_battery_portrait(scr, y: int, x: int, w: int, s: dict, expanded: bool) -> int:
+    b = s["bat"]
+    cap = b.get("cap") or 0
+    col = _pct_color(100 - cap, 50, 80)
+    rows = 4 if expanded else 3
+    _box(scr, y, x, rows, w, "电池")
+    bar_w = max(6, min(12, w - 30))
+    _lr_row(scr, y + 1, x, w,
+            f"{int(cap):>3}% {_bar(cap, bar_w)} {_bat_runtime(b)}", col,
+            f"{f(b.get('energy_wh'),1)}Wh", C_VALUE)
+    if expanded:
+        _lr_row(scr, y + 2, x, w,
+                f"{f(b.get('volt'),2,'V')} {f(b.get('amp'),2,'A')}", C_LABEL,
+                f"循环{int(b.get('cycles') or 0)} 健康{f(b.get('health'),0,'%')}", C_LABEL)
+    return rows
+
+
+def _sec_io_portrait(scr, y: int, x: int, w: int, s: dict, split_io: bool) -> int:
+    mem, io, net = s.get("mem", {}), s.get("io", {}), s.get("net", {})
+    rows = 5 if split_io else 4
+    _box(scr, y, x, rows, w, "系统")
+    nv_parts = [f"{n['name'][:8]} {f(n['temp'],0,'℃')}" for n in s.get("nvme", [])[:2]]
+    stor = "存储 " + (" ".join(nv_parts) if nv_parts else "—")
+    io_txt = f"读{f(io.get('rd'),0)} 写{f(io.get('wr'),0)}MB/s"
+    net_txt = f"↓{f(net.get('rx'),2)} ↑{f(net.get('tx'),2)}MB/s"
+    mem_txt = (f"内存 {f(mem.get('used_gb'),1)}/{f(mem.get('total_gb'),1)}G"
+               f"({f(mem.get('pct'),0)}%) SPD {f(mem.get('spd_temp'),0,'℃')}")
+    wifi_t = (s.get("wifi") or {}).get("temp")
+    wifi_txt = f"WiFi {f(wifi_t,0,'℃')}" if wifi_t is not None else ""
+    if split_io:
+        _lr_row(scr, y + 1, x, w, stor, C_VALUE)
+        _lr_row(scr, y + 2, x, w, f"磁盘 {io_txt}", C_LABEL, f"网络 {net_txt}", C_LABEL)
+        _lr_row(scr, y + 3, x, w, mem_txt, C_VALUE, wifi_txt, C_LABEL)
+    else:
+        _lr_row(scr, y + 1, x, w, stor, C_VALUE, io_txt, C_LABEL)
+        _lr_row(scr, y + 2, x, w, mem_txt, C_VALUE, f"网 {net_txt}", C_LABEL)
+    return rows
+
+
+def _draw_portrait(scr, h: int, w: int, s: dict, hist: dict) -> None:
+    avail_h = h - 3
+    expanded = avail_h >= 27
+    compact = avail_h < 20
+    y = 2
+    y += _sec_cpu_portrait(scr, y, 0, w, s, hist, expanded)
+    y += _sec_gpu_portrait(scr, y, 0, w, s, hist, expanded)
+    if compact:
+        y += _sec_total_thermal(scr, y, 0, w, s)
+    else:
+        _box(scr, y, 0, 3, w, "整机")
+        src = "电池实测" if s["src"] == "battery" else "分量估算"
+        igpu = f" · 核显 {f(s.get('igpu'),2,'W')}" if s.get("igpu") is not None and w >= 48 else ""
+        pts = f"{len(hist['total'])} 点" if len(hist["total"]) > 1 else ""
+        _lr_row(scr, y + 1, 0, w, f"{f(s['total'],1,' W'):>7}  {src}{igpu}", C_VALUE, pts, C_DIM)
+        y += 3
+        y += _sec_thermal_portrait(scr, y, 0, w, s, expanded and (h - 1 - y >= 11))
+    if y + 3 <= h - 1:
+        y += _sec_battery_portrait(scr, y, 0, w, s, expanded and (h - 1 - y >= 9))
+    split_io = (w < 68 or expanded) and (h - 1 - y >= 5)
+    need_io = 5 if split_io else 4
+    if y + need_io <= h - 1:
+        _sec_io_portrait(scr, y, 0, w, s, split_io)
+
+
 def draw(scr, paused: bool = False) -> None:
     scr.erase()
     h, w = scr.getmaxyx()
@@ -1124,10 +1385,17 @@ def draw(scr, paused: bool = False) -> None:
     load = s.get("load") or _loadavg_1m()
     clock = time.strftime("%H:%M:%S")
 
-    # 标题栏
-    _put(scr, 0, 0, " " * (w - 1), w - 1, _attr(C_TITLE))
-    _put(scr, 0, 1, f" jlpower  ·  {s['profile']}  ·  EC {ec['label']}  ·  {mux}"
-                    f"  ·  负载 {load}  ·  {clock} ", w - 2, _attr(C_TITLE, True))
+    # 标题栏（窄屏自动省略次要项，保留档位与时间）
+    _put(scr, 0, 0, " " * max(0, w - 1), w - 1, _attr(C_TITLE))
+    if w >= 76:
+        hdr = f" jlpower  ·  {s['profile']}  ·  EC {ec['label']}  ·  {mux}  ·  负载 {load}  ·  {clock} "
+    elif w >= 62:
+        hdr = f" jlpower · {s['profile']} · EC {ec['label']} · {mux} · {load} · {clock} "
+    elif w >= 50:
+        hdr = f" jlpower · {s['profile']} · EC {ec['label']} · {mux} · {clock} "
+    else:
+        hdr = f" jlpower · {s['profile']} · {ec['label']} · {clock} "
+    _put(scr, 0, 1, hdr, max(0, w - 2), _attr(C_TITLE, True))
 
     y = 2
     if w >= 108:
@@ -1142,6 +1410,8 @@ def draw(scr, paused: bool = False) -> None:
         if y2 + 4 <= h - 1:
             y2 = y2 + _sec_io(scr, y2, x2, w2, s)
         y = max(y1, y2)
+    elif w < 84:
+        _draw_portrait(scr, h, w, s, hist)
     else:
         compact = h < 24
         y = y + _sec_cpu(scr, y, 0, w, s, hist)
@@ -1155,15 +1425,16 @@ def draw(scr, paused: bool = False) -> None:
         if y + 4 <= h - 1:
             y = y + _sec_io(scr, y, 0, w, s)
 
-    hint = " q 退出   r 重置   p 暂停   1-6 切档   h 帮助"
+    hint = (" q 退出  r 重置  p 暂停  1-6 切档  h 帮助"
+            if w >= 52 else " q退 r清 p停 1-6档 h助")
     if paused:
-        hint += "   [已暂停]"
-    _put(scr, h - 1, 1, hint, w - 2, _attr(C_WARN if paused else C_DIM))
+        hint += "  [已暂停]" if w >= 52 else " [停]"
+    _put(scr, h - 1, 1, hint, max(0, w - 2), _attr(C_WARN if paused else C_DIM))
     scr.refresh()
 
 
 def draw_help(scr) -> None:
-    """帮助覆盖层。"""
+    """帮助覆盖层（自适应窄屏）。"""
     h, w = scr.getmaxyx()
     lines = [
         ("快捷键", C_TITLE),
@@ -1179,14 +1450,14 @@ def draw_help(scr) -> None:
         lines.append((f"     {i}    {_pad(name, 8)}  {PROFILE_LABEL.get(name, '')}", C_LABEL))
     lines.append(("", 0))
     lines.append(("  数据来源：RAPL / NVML / amdgpu / nvme / EC(HUD)", C_DIM))
-    bw = max(_dw(t) for t, _ in lines) + 4
-    bh = len(lines) + 2
+    bw = min(w, max(_dw(t) for t, _ in lines) + 4)
+    bh = min(max(4, h - 1), len(lines) + 2)
     y0 = max(0, (h - bh) // 2)
     x0 = max(0, (w - bw) // 2)
     scr.erase()
     _box(scr, y0, x0, bh, bw, "jlpower-top 帮助")
-    for i, (text, color) in enumerate(lines):
-        _put(scr, y0 + 1 + i, x0 + 2, _pad(text, bw - 4), bw - 4, _attr(color))
+    for i, (text, color) in enumerate(lines[:max(0, bh - 2)]):
+        _put(scr, y0 + 1 + i, x0 + 2, _pad(text, max(0, bw - 4)), max(0, bw - 4), _attr(color))
     scr.refresh()
 
 
@@ -1214,13 +1485,15 @@ class _PreviewScreen:
     def refresh(self): pass
 
     def addnstr(self, y, x, text, n, attr=0):
-        """按「显示列」写入：中文占 2 列，第二列放占位符，渲染时跳过。"""
-        if y < 0 or y >= self.h:
+        """与 curses addnstr 一致按字符上限 n 写入，同时按「显示列」防越界（中文占 2 列）。"""
+        if y < 0 or y >= self.h or n <= 0:
             return
         col = x
-        for ch in text:
+        for idx, ch in enumerate(text):
+            if idx >= n:
+                break
             wid = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
-            if col + wid > min(self.w, x + n):
+            if col + wid > self.w:
                 break
             if 0 <= col < self.w:
                 self.buf[y][col] = ch
@@ -1307,8 +1580,10 @@ def main() -> int:
               f"（{'电池实测' if s['src']=='battery' else '分量估算'}）")
         print(f"温度      Tctl {f(t.get('tctl'),1)}  Tccd1 {f(t.get('tccd1'),1)}  "
               f"Tccd2 {f(t.get('tccd2'),1)} ℃")
-        print(f"风扇      {int(fan['rpm']) if fan.get('rpm') else '—'} RPM   "
-              f"挡位 {fan.get('level') if fan.get('level') is not None else '—'}")
+        c_rpm, g_rpm = _fan_val(fan.get("rpm")), _fan_val(fan.get("rpm_gpu"))
+        c_lv = fan.get("level") if fan.get("level") is not None else "—"
+        g_lv = fan.get("level_gpu") if fan.get("level_gpu") is not None else "—"
+        print(f"风扇      CPU {c_rpm} / GPU {g_rpm} RPM   挡位 {c_lv}/{g_lv}")
         ch = f" · 充电 {f(b.get('charge_w'),1,'W')}" if b.get('charge_w') else ""
         rt = (f"{b['runtime_h']:.1f} h（剩余）" if b.get("runtime_h")
               else f"{b['to_full_h']:.1f} h（充满）" if b.get("to_full_h")

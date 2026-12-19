@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""jlpower-vf —— NVIDIA RTX V/F 曲线只读导出、档位预览与单次下发工具。
+
+用法：
+  jlpower-vf dump                 # 只读导出当前 Graphics 域 V/F 点表（D3cold 时安全跳过）
+  jlpower-vf dump --json          # JSON 格式输出（含 127 点及 Max-Q 跳变检测）
+  jlpower-vf preview game         # 预览 profiles.toml 中 game 档位 dgpu_vf 分段规划
+  sudo jlpower-vf apply game      # 带过渡锁频护栏应用 game 档位 V/F 曲线
+  sudo jlpower-vf reset           # 将 NVAPI V/F 曲线偏移清零
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+
+def _bootstrap() -> None:
+    here = os.path.dirname(os.path.realpath(__file__))
+    for cand in (os.environ.get("JLPOWER_LIB"),
+                 os.path.join(here, "..", "lib"),
+                 "/usr/lib/jlpower"):
+        if cand and os.path.isdir(os.path.join(cand, "jlpower")):
+            sys.path.insert(0, os.path.abspath(cand))
+            return
+
+
+_bootstrap()
+
+from jlpower.core import load_config  # noqa: E402
+from jlpower.engine import Engine  # noqa: E402
+from jlpower.nvapi_vf import (  # noqa: E402
+    VfPoint,
+    dump_vf_in_process,
+    plan_segmented_vf_offsets,
+)
+
+
+def _points_from_dump(raw: list[dict]) -> list[VfPoint]:
+    return [
+        VfPoint(
+            index=int(p["index"]),
+            freq_khz=int(p["freq_khz"]),
+            volt_uv=int(p["volt_uv"]),
+            delta_khz=int(p["delta_khz"]),
+        )
+        for p in raw
+    ]
+
+
+def cmd_dump(as_json: bool) -> int:
+    res = dump_vf_in_process()
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if res.get("skipped"):
+        print(f"跳过: {res.get('detail') or res.get('power_state')}")
+        return 0
+    if not res.get("ok"):
+        print(f"读取失败: {res.get('detail')}", file=sys.stderr)
+        return 1
+
+    pts = _points_from_dump(res.get("points", []))
+    print(f"GPU: {res.get('gpu_name') or 'NVIDIA'} | power_state={res.get('power_state')} | "
+          f"Graphics 域点数={len(pts)} | scale={res.get('scale')}")
+    print(f"{'idx':>4}  {'volt(mV)':>8}  {'freq(MHz)':>10}  {'delta(MHz)':>10}  {'step_diff':>9}")
+    prev_f = None
+    for p in pts:
+        diff = f"{(p.freq_khz - prev_f) / 1000.0:+8.1f}" if prev_f is not None else "       -"
+        prev_f = p.freq_khz
+        print(f"{p.index:4d}  {p.volt_mv:8.1f}  {p.freq_mhz:10.1f}  {p.delta_mhz:+10.1f}  {diff}")
+    return 0
+
+
+def cmd_preview(profile: str, etc_dir: str | None) -> int:
+    cfg = load_config(etc_dir)
+    prof = cfg.profile(profile)
+    vf_cfg = prof.get("dgpu_vf")
+    if not isinstance(vf_cfg, dict):
+        print(f"档位 {profile!r} 未配置 dgpu_vf（当前使用 NVML 全局偏置: "
+              f"core={prof.get('dgpu_core_offset', 0):+d}, max={prof.get('dgpu_core_max')}）")
+        return 0
+
+    res = dump_vf_in_process()
+    if res.get("skipped") or not res.get("ok"):
+        print(f"无法读取实时曲线 ({res.get('detail') or res.get('power_state')})", file=sys.stderr)
+        return 1
+
+    pts = _points_from_dump(res.get("points", []))
+    if any(p.delta_khz != 0 for p in pts):
+        print("提示：当前显卡已有非零 V/F 偏置，预览按 live-delta 推算；实际应用时会先归零再计算。\n")
+        pts = [
+            VfPoint(p.index, p.freq_khz - p.delta_khz, p.volt_uv, 0)
+            for p in pts
+        ]
+
+    targets = plan_segmented_vf_offsets(pts, vf_cfg, fallback_cap_mhz=prof.get("dgpu_core_max"))
+    print(f"档位 {profile} 曲线规划: {vf_cfg} (cap={prof.get('dgpu_core_max')} MHz)")
+    print(f"{'idx':>4}  {'volt(mV)':>8}  {'stock(MHz)':>10}  {'plan_d(MHz)':>11}  {'target(MHz)':>11}")
+    for p in pts:
+        d = targets.get(p.index, 0)
+        print(f"{p.index:4d}  {p.volt_mv:8.1f}  {p.freq_mhz:10.1f}  {d/1000.0:+11.1f}  {(p.freq_khz+d)/1000.0:11.1f}")
+    return 0
+
+
+def cmd_apply(profile: str, etc_dir: str | None) -> int:
+    cfg = load_config(etc_dir)
+    prof = cfg.profile(profile)
+    vf_cfg = prof.get("dgpu_vf")
+    if not isinstance(vf_cfg, dict):
+        print(f"档位 {profile!r} 未配置 dgpu_vf", file=sys.stderr)
+        return 1
+    eng = Engine(cfg)
+    cap = vf_cfg.get("cap_mhz", prof.get("dgpu_core_max"))
+    if cap:
+        guard = eng._lock_gpu(int(cap), None, None)
+        print(f"[过渡护栏] {guard.name}: {guard.detail}")
+    st = eng.gpu.apply_vf_curve(vf_cfg, cap_mhz=prof.get("dgpu_core_max"))
+    print(f"[曲线下发] {st.name}: ok={st.ok} skipped={st.skipped} | {st.detail}")
+    return 0 if (st.ok or st.skipped) else 1
+
+
+def cmd_reset(etc_dir: str | None) -> int:
+    cfg = load_config(etc_dir)
+    eng = Engine(cfg)
+    st = eng.gpu.apply_vf_curve(None, reset=True)
+    print(f"[曲线清零] {st.name}: ok={st.ok} skipped={st.skipped} | {st.detail}")
+    return 0 if (st.ok or st.skipped) else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="jlpower NVIDIA V/F 曲线工具")
+    ap.add_argument("--etc", default=None, help="配置目录（默认按 jlpower 规则探测）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_dump = sub.add_parser("dump", help="只读导出当前 V/F 曲线")
+    p_dump.add_argument("--json", action="store_true")
+
+    p_prev = sub.add_parser("preview", help="预览档位分段 V/F 规划结果")
+    p_prev.add_argument("profile", nargs="?", default="game")
+
+    p_app = sub.add_parser("apply", help="应用指定档位 V/F 曲线（需 root）")
+    p_app.add_argument("profile")
+
+    sub.add_parser("reset", help="清零 V/F 曲线偏移（需 root）")
+
+    args = ap.parse_args()
+    if args.cmd == "dump":
+        return cmd_dump(args.json)
+    if args.cmd == "preview":
+        return cmd_preview(args.profile, args.etc)
+    if args.cmd == "apply":
+        return cmd_apply(args.profile, args.etc)
+    if args.cmd == "reset":
+        return cmd_reset(args.etc)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import gi
@@ -48,12 +49,20 @@ class Client:
     # ------------------------------------------------------------- call ----
     def call(self, method: str, arg: str | None = None) -> Any:
         params = GLib.Variant("(s)", (arg,)) if arg is not None else None
-        try:
-            res = self.proxy.call_sync(method, params, Gio.DBusCallFlags.NONE,
-                                       self.timeout, None)
-        except GLib.Error as exc:
-            hint = "（守护进程可能仍在后台执行）" if "Timed out" in exc.message else ""
-            raise DaemonUnavailable(f"{method} 失败: {exc.message}{hint}") from exc
+        deadline = time.monotonic() + 4.0
+        while True:
+            try:
+                res = self.proxy.call_sync(method, params, Gio.DBusCallFlags.NONE,
+                                           self.timeout, None)
+                break
+            except GLib.Error as exc:
+                msg = exc.message or ""
+                if ("ServiceUnknown" in msg or "NameHasNoOwner" in msg) and time.monotonic() < deadline:
+                    self._proxy = None
+                    time.sleep(0.25)
+                    continue
+                hint = "（守护进程可能仍在后台执行）" if "Timed out" in msg else ""
+                raise DaemonUnavailable(f"{method} 失败: {msg}{hint}") from exc
         if res is None:
             return None
         payload = res.unpack()[0]
@@ -98,6 +107,21 @@ class Client:
 
     def reload(self) -> dict[str, Any]:
         return self.call("Reload")
+
+    def set_kbd(self, spec: str) -> dict[str, Any]:
+        return self.call("SetKbd", spec)
+
+    def set_battery_limit(self, pct: int) -> dict[str, Any]:
+        return self.call("SetBatteryLimit", int(pct))
+
+    def set_aux_switch(self, spec: str) -> dict[str, Any]:
+        return self.call("SetAuxSwitch", spec)
+
+    def smu_co(self) -> dict[str, Any]:
+        return self.call("GetSmuCo")
+
+    def set_curve_shaper(self, spec: str) -> dict[str, Any]:
+        return self.call("SetCurveShaper", spec)
 
     def on_signal(self, name: str, cb) -> int:
         return self.proxy.connect(f"g-signal", self._wrap(name, cb))

@@ -262,6 +262,14 @@ def probe() -> dict:
                                                            "nvidia-powerd.service")]).strip()
     gpu["dyn_pm"] = next((l for l in sh(["grep", "DynamicPowerManagement", "/proc/driver/nvidia/params"]).splitlines()), "")
     gpu["uniwill_module"] = "已加载" if "uniwill" in sh(["lsmod"]) else "未加载"
+    mods = sh(["lsmod"])
+    gpu["ryzen_smu"] = "已加载" if "ryzen_smu" in mods else "未加载"
+    gpu["zenergy"] = "已加载" if "zenergy" in mods else "未加载"
+    gpu["tcp_cc"] = _safe("/proc/sys/net/ipv4/tcp_congestion_control")
+    gpu["nvme_sched"] = {
+        os.path.basename(os.path.dirname(os.path.dirname(p))): _safe(p)
+        for p in sorted(_glob.glob("/sys/block/nvme*/queue/scheduler"))
+    }
     r["gpu"] = gpu
 
     # -- 其它 -------------------------------------------------------------
@@ -330,7 +338,9 @@ def human(r: dict) -> str:
     L.append(f"[GPU] {g['nvidia_smi']}")
     L.append(f"      ctgp_offset: {g['ctgp_path'] or '无'}  value={g['ctgp_value']}")
     L.append(f"      power_state={g['power_state']}  nvidia-powerd={g['powerd']}")
-    L.append(f"      uniwill-laptop={g['uniwill_module']}")
+    L.append(f"      uniwill-laptop={g['uniwill_module']}  ryzen_smu={g.get('ryzen_smu', '?')}  zenergy={g.get('zenergy', '?')}")
+    if g.get("tcp_cc"):
+        L.append(f"      tcp_cc={g['tcp_cc']}  nvme={g.get('nvme_sched')}")
     if g.get("dyn_pm"):
         L.append(f"      {g['dyn_pm'].strip()}")
     L.append("")

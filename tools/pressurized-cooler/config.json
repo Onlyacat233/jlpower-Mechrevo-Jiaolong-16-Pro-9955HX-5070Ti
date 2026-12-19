@@ -1,0 +1,69 @@
+{
+  "_comment": "MECHREVO 蛟龙16 Pro (X6xR55xK) 竖立侧挂式压风散热器 + 可拆可调高度支撑柱参数（单位: mm）",
+  "laptop": {
+    "_note": "长宽已按官方规格(356.68x253.8)预填；请补测 intake_span_w/intake_h/exhaust_margin/edge_thickness(注意24.8是合盖总厚)",
+    "body_width_mm": 356.68,
+    "body_depth_mm": 253.8,
+    "edge_thickness_mm": 23.0,
+    "intake_span_w_mm": 325.0,
+    "intake_h_mm": 83.0,
+    "exhaust_margin_bottom_mm": 35.0
+  },
+  "plenum": {
+    "_note": "进风压风仓参数：海绵槽宽 8mm 适配常见 8x5mm 或 8x6mm 高回弹泡棉条",
+    "cavity_depth_mm": 24.0,
+    "wall_t_mm": 3.2,
+    "flange_pad_mm": 12.0,
+    "foam_groove_w_mm": 8.0,
+    "foam_groove_d_mm": 2.8,
+    "plate_interface_w_mm": 134.0,
+    "plate_interface_h_mm": 134.0,
+    "plate_screw_pitch_mm": 120.0,
+    "plate_screw_hole_d_mm": 4.4,
+    "plate_t_mm": 4.0,
+    "baffle_length_mm": 55.0,
+    "baffle_t_mm": 3.2
+  },
+  "fans": {
+    "axial_12025": {
+      "bore_d_mm": 116.0,
+      "mount_pitch_mm": 105.0,
+      "mount_hole_d_mm": 4.5
+    },
+    "blower_12032": {
+      "_note": "实拍12032蓝图: 壳体120x120x32, 左侧出风口高60.0x厚32.0, 三角105x105固定孔",
+      "body_w_mm": 120.0,
+      "body_h_mm": 120.0,
+      "outlet_w_mm": 60.0,
+      "outlet_h_mm": 32.0,
+      "mount_x_pitch_mm": 105.0,
+      "mount_y_pitch_mm": 105.0,
+      "mount_hole_d_mm": 4.4
+    },
+    "blower_9733": {
+      "outlet_w_mm": 56.0,
+      "outlet_h_mm": 28.0,
+      "mount_x_pitch_mm": 84.0,
+      "mount_y_pitch_mm": 84.0,
+      "mount_hole_d_mm": 4.4
+    }
+  },
+  "pillars": {
+    "_note": "可拆卸 + 粗牙无级调高支撑柱（3 柱一组），支持滑入风道底边燕尾槽或独立放置",
+    "base_w_mm": 48.0,
+    "base_d_mm": 44.0,
+    "base_h_mm": 26.0,
+    "thread_major_d_mm": 24.0,
+    "thread_pitch_mm": 4.0,
+    "thread_depth_mm": 1.6,
+    "thread_clearance_mm": 0.4,
+    "shaft_travel_mm": 38.0,
+    "cradle_pad_mm": 2.0,
+    "cradle_wall_mm": 3.6,
+    "cradle_lip_h_mm": 14.0,
+    "cradle_len_mm": 42.0,
+    "dovetail_w_mm": 16.0,
+    "dovetail_h_mm": 4.5,
+    "dovetail_clearance_mm": 0.25
+  }
+}

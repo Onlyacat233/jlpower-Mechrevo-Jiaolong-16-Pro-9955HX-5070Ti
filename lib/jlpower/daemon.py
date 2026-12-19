@@ -22,8 +22,9 @@ gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
 from .backends import GpuBackend  # noqa: E402
-from .core import Config, hardware_check, load_config, log, run_dir, setup_logging, state_dir  # noqa: E402
+from .core import Config, Step, hardware_check, load_config, log, run_dir, setup_logging, state_dir  # noqa: E402
 from .engine import Engine  # noqa: E402
+from .fan_curve import FanCurveController  # noqa: E402
 
 from .iface import BUS_NAME, IFACE, OBJ_PATH, PPD_BUS_NAME, PPD_LEGACY_BUS_NAME, XML  # noqa: E402
 from .ppd import PowerProfilesBridge  # noqa: E402
@@ -49,8 +50,10 @@ class Daemon:
         self._cool_streak = 0
         self._thermal_prev_profile: str | None = None
         self._thermal_prev_auto: bool = False
+        self._proc_prev_profile: str | None = None
         self._hist_e: int | None = None
         self._hist_t: float = 0.0
+        self.fan_ctl = FanCurveController(self.cfg)
         self.ppd = PowerProfilesBridge(self)
 
     # ------------------------------------------------------------ bus ------
@@ -162,15 +165,38 @@ class Daemon:
             self._thermal_prev_profile = None
             self._thermal_prev_auto = False
             self._cool_streak = 0
+            if self.fan_ctl.mode != "auto" and self.engine.ec.available:
+                self.fan_ctl.stop(self.engine.ec)
             return self._publish(self.engine.restore())
         if method == "GetStatus":
             st = self.engine.status()
-            st["fan_manual"] = None
+            st["fan_manual"] = (
+                self.fan_ctl.status_dict() if self.fan_ctl.mode != "auto" else None
+            )
             return self._publish(st, signal="__none__")
         if method == "SetFan":
             return self.SetFan(str(args[0]))
         if method == "GetFan":
             return self.GetFan()
+        if method == "SetKbd":
+            data = json.loads(str(args[0])) if str(args[0]).startswith("{") else {}
+            if not data and str(args[0]).isdigit():
+                data = {"brightness": int(args[0])}
+            res = self.engine.set_kbd(data.get("brightness"), data.get("rgb"))
+            return json.dumps(res, ensure_ascii=False)
+        if method == "SetBatteryLimit":
+            res = self.engine.set_battery_limit(int(args[0]))
+            return json.dumps(res, ensure_ascii=False)
+        if method == "SetAuxSwitch":
+            parts = str(args[0]).split(":", 1)
+            res = self.engine.set_aux_switch(parts[0], parts[1].lower() in ("1", "true", "on"))
+            return json.dumps(res, ensure_ascii=False)
+        if method == "GetSmuCo":
+            return json.dumps(self.engine.smu_co(), ensure_ascii=False)
+        if method == "SetCurveShaper":
+            raw = str(args[0]).strip()
+            cfg = None if raw in ("", "clear", "null") else json.loads(raw)
+            return json.dumps(self.engine.set_curve_shaper(cfg), ensure_ascii=False)
         if method == "GetMux":
             return json.dumps({"ok": True, "mux": self.engine.detect.mux_actual()},
                               ensure_ascii=False)
@@ -196,6 +222,7 @@ class Daemon:
                 name = self.engine.state.profile or self.engine.auto_profile()
                 res = self.engine.apply(name)
                 log().info("重放档位 %s（唤醒后恢复 SMU/EPP 设置）", name)
+            self._rearm_fan_after_resume()
             return self._publish(res, signal="__none__")
         if method == "MuxSnapshot":
             mode = self.engine.detect.mux_actual()
@@ -209,6 +236,7 @@ class Daemon:
             new_engine = Engine(new_cfg)
             self.cfg = new_cfg
             self.engine = new_engine
+            self.fan_ctl.reload_config(new_cfg)
             return json.dumps({"ok": True, "profiles": list(self.cfg.profiles)}, ensure_ascii=False)
         raise KeyError(f"未知方法 {method}")
 
@@ -285,10 +313,11 @@ class Daemon:
             val = cur.get("value")
             if val is None:
                 return True
+            base_val = int(cur.get("base", int(val) & ~self.engine.ec.BIT_FULL_FAN))
             # 改为每次轮询都校正：即使 EPP 被别的组件改掉，也会被拉回来
-            changed = val != self._last_ec_mode
-            self._last_ec_mode = val
-            epp, reason = self.engine.effective_epp(self.engine.state.profile, val)
+            changed = base_val != self._last_ec_mode
+            self._last_ec_mode = base_val
+            epp, reason = self.engine.effective_epp(self.engine.state.profile, base_val)
             if not epp:
                 if changed:
                     log().info("物理键处于 %s (0x%02X)，无对应 EPP 策略（跳过同步）", cur.get("label"), val)
@@ -330,13 +359,15 @@ class Daemon:
         return True
 
     def _poll_gpu_guard(self) -> bool:
-        """若当前档位设置了非零 GPU 频率偏移但外部将其清零，则自动恢复。"""
+        """若当前档位设置了非零 GPU 频率偏移/VF 曲线但外部将其清零，则自动恢复。"""
         try:
             pname = self.engine.state.profile or ""
             prof = self.engine.cfg.profiles.get(pname)
             if not prof:
                 return True
-            want_core = int(prof.get("dgpu_core_offset", 0) or 0)
+            vf_cfg = prof.get("dgpu_vf")
+            use_vf_curve = isinstance(vf_cfg, dict) and bool(vf_cfg)
+            want_core = 0 if use_vf_curve else int(prof.get("dgpu_core_offset", 0) or 0)
             want_mem = int(prof.get("dgpu_mem_offset", 0) or 0)
             if (want_core, want_mem) == (0, 0):
                 self._last_gpu_err = ""
@@ -348,6 +379,19 @@ class Daemon:
                 self._last_gpu_err = ""
                 return True
             step = self.engine.gpu.set_clock_offsets(want_core, want_mem)
+            if step.ok and use_vf_curve:
+                core_max = prof.get("dgpu_core_max")
+                guard_cap = vf_cfg.get("cap_mhz", core_max)
+                if guard_cap:
+                    self.engine._lock_gpu(int(guard_cap), None, None)
+                vf_step = self.engine.gpu.apply_vf_curve(vf_cfg, cap_mhz=core_max)
+                if vf_step.skipped and "libnvidia-api" in vf_step.detail and prof.get("dgpu_core_offset"):
+                    step = self.engine.gpu.set_clock_offsets(
+                        int(prof.get("dgpu_core_offset") or 0), want_mem)
+                elif not vf_step.ok:
+                    step = vf_step
+                elif not vf_step.skipped:
+                    step = Step(step.name, True, f"{step.detail}; {vf_step.detail}")
             if step.ok:
                 self._last_gpu_err = ""
                 log().info("档位 %s：检测到 GPU 偏移被外部清零，已自动恢复 %s", pname, step.detail)
@@ -417,30 +461,100 @@ class Daemon:
         "max":    (0x30, 0),
     }
 
+    def _read_fan_temps(self) -> tuple[float | None, float | None]:
+        """读取 CPU 温度与（仅 D0 时）EC GPU 温度，绝不唤醒休眠独显。"""
+        th = self.engine.detect.thermals() or {}
+        cands = [th.get(k) for k in ("cpu_Tctl", "cpu_Tccd1", "cpu_Tccd2") if th.get(k) is not None]
+        cpu_t = max(float(x) for x in cands) if cands else None
+        gpu_t: float | None = 0.0
+        if GpuBackend.power_state() == "D0" and self.engine.ec.available:
+            ok, v = self.engine.ec.read_reg(self.engine.ec.REG_TEMP_GPU)
+            if ok and 0 < (int(v) & 0xFF) < 120:
+                gpu_t = float(int(v) & 0xFF)
+        return cpu_t, gpu_t
+
+    def _rearm_fan_after_resume(self) -> None:
+        if self.fan_ctl.mode == "fixed":
+            self.fan_ctl.start_fixed(self.fan_ctl.fixed_cpu, self.fan_ctl.fixed_gpu, self.engine.ec)
+        elif self.fan_ctl.mode == "curve":
+            cpu_t, gpu_t = self._read_fan_temps()
+            spec = f"curve:{self.fan_ctl.preset}" if self.fan_ctl.preset != "custom" else "curve"
+            self.fan_ctl.start_curve(spec, cpu_t, gpu_t, self.engine.ec)
+
+    @staticmethod
+    def _parse_pwm_token(tok: str) -> int:
+        s = tok.strip()
+        if s.endswith("%"):
+            pct = max(0.0, min(100.0, float(s[:-1])))
+            return int(round(pct * 2.0))
+        return int(round(float(s)))
+
     def SetFan(self, value) -> str:
-        """按 EC 性能档调风扇：quiet / normal / max / auto。
+        """风扇控制：quiet / normal / max / auto / curve[:name|json] / pwm:<0-200|0-100%>。
 
-        为什么不用直接写占空比（0x075B）：实测写入能落地但 EC 完全忽略，
-        那只是状态镜像。真正起作用的是 0x0751 性能档 —— 它换的是整条风扇曲线。
-        风扇惯性大，切换后约 15~20 秒才稳定。
-
-        注意：这会覆盖物理键当前档位；再按一次物理键即可恢复同步。
+        曲线与直控 PWM 通过 0x0751 bit6 + WMI 0x1804/0x1809 实现（不碰 0x0741 bit0，
+        物理模式按键继续可用）；退出或按物理键时交还给 EC 原厂自动曲线。
         """
-        v = str(value).strip().lower()
+        raw = str(value).strip()
+        v = raw.lower()
         if v == "auto":
+            s_pwm = self.fan_ctl.stop(self.engine.ec)
             s_q = self.engine.ec.set_quiet_boost(0)
             cur = self.engine.ec.current_mode()
             c_val = cur.get("value")
             c_str = f"0x{c_val:02X}" if c_val is not None else "未知"
-            detail = f"静音位已复位；EC 性能档仍为 {cur.get('label', '?')} ({c_str})，按一次物理键恢复同步"
-            if s_q.ok or s_q.skipped:
+            detail = f"已恢复 EC 自动风扇；EC 性能档为 {cur.get('label', '?')} ({c_str})"
+            ok = (s_pwm.ok or s_pwm.skipped) and (s_q.ok or s_q.skipped)
+            if ok:
                 log().info("风扇：%s", detail)
             else:
-                log().warning("风扇静音位复位失败：%s", s_q.detail)
-            return self._publish({"ok": s_q.ok or s_q.skipped, "fan": "auto",
-                                  "detail": detail, "steps": [s_q.as_dict()]}, signal="__none__")
+                log().warning("风扇恢复失败：pwm=%s quiet=%s", s_pwm.detail, s_q.detail)
+            return self._publish({"ok": ok, "fan": "auto", "fan_mode": "auto",
+                                  "detail": detail, "steps": [s_pwm.as_dict(), s_q.as_dict()]},
+                                 signal="__none__")
+
+        if v == "curve" or v.startswith("curve:"):
+            cpu_t, gpu_t = self._read_fan_temps()
+            s_q = self.engine.ec.set_quiet_boost(0)
+            try:
+                step = self.fan_ctl.start_curve(raw, cpu_t, gpu_t, self.engine.ec)
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                raise ValueError(str(exc)) from exc
+            ok = step.ok or step.skipped
+            if ok:
+                log().info("风扇：启动曲线 %s（%s）", self.fan_ctl.preset, step.detail)
+            else:
+                self.fan_ctl.stop(self.engine.ec)
+                log().warning("风扇曲线 %s 启动失败：%s", self.fan_ctl.preset, step.detail)
+            return self._publish({"ok": ok, "fan": f"curve:{self.fan_ctl.preset}",
+                                  "fan_mode": self.fan_ctl.mode,
+                                  "fan_manual": self.fan_ctl.status_dict(),
+                                  "steps": [s_q.as_dict(), step.as_dict()]}, signal="__none__")
+
+        if v.startswith("pwm:") or v.endswith("%") or v.isdigit():
+            payload = raw.split(":", 1)[1] if ":" in raw else raw
+            parts = [p for p in payload.split(",") if p.strip()]
+            if not parts or len(parts) > 2:
+                raise ValueError(f"无效风扇 PWM 参数: {value}")
+            c_duty = self._parse_pwm_token(parts[0])
+            g_duty = self._parse_pwm_token(parts[1]) if len(parts) == 2 else c_duty
+            s_q = self.engine.ec.set_quiet_boost(0)
+            step = self.fan_ctl.start_fixed(c_duty, g_duty, self.engine.ec)
+            ok = step.ok or step.skipped
+            if ok:
+                log().info("风扇：固定 PWM cpu=%d gpu=%d", self.fan_ctl.fixed_cpu, self.fan_ctl.fixed_gpu)
+            else:
+                self.fan_ctl.stop(self.engine.ec)
+                log().warning("风扇固定 PWM 失败：%s", step.detail)
+            return self._publish({"ok": ok, "fan": f"pwm:{self.fan_ctl.fixed_cpu}",
+                                  "fan_mode": self.fan_ctl.mode,
+                                  "fan_manual": self.fan_ctl.status_dict(),
+                                  "steps": [s_q.as_dict(), step.as_dict()]}, signal="__none__")
+
         if v not in self.FAN_MODES:
-            raise ValueError(f"未知风扇模式: {v}")
+            raise ValueError(f"未知风扇模式: {value}")
+        if self.fan_ctl.mode != "auto":
+            self.fan_ctl.stop(self.engine.ec)
         perf, quiet = self.FAN_MODES[v]
         s_p = self.engine.ec.write_reg(0x0751, perf, verify=False)
         s_q = self.engine.ec.set_quiet_boost(quiet)
@@ -454,14 +568,84 @@ class Daemon:
 
     def GetFan(self) -> str:
         levels = self.engine.ec.fan_level() if self.engine.ec.available else {}
-        return json.dumps({"cpu_rpm": levels.get("cpu"),
-                           "gpu_rpm": levels.get("gpu")},
-                          ensure_ascii=False)
+        out: dict[str, Any] = {
+            "cpu_rpm": levels.get("cpu"),
+            "gpu_rpm": levels.get("gpu"),
+        }
+        if self.fan_ctl.mode != "auto":
+            out.update(self.fan_ctl.status_dict())
+            if self.engine.ec.available:
+                out.update(self.engine.ec.read_fan_pwm())
+        return json.dumps(out, ensure_ascii=False)
+
+    def _poll_fan_curve(self) -> bool:
+        try:
+            if self.fan_ctl.mode != "auto" and self.engine.ec.available:
+                cpu_t, gpu_t = self._read_fan_temps()
+                self.fan_ctl.tick(self.engine.ec, cpu_t, gpu_t)
+        except Exception:  # noqa: BLE001
+            log().exception("风扇曲线轮询异常")
+        return True
 
     def _poll_fan_hint(self) -> bool:
         return True
 
     # ----------------------------------------------------------- history ---
+    @staticmethod
+    def _scan_proc_comms() -> set[str]:
+        comms: set[str] = set()
+        try:
+            with os.scandir("/proc") as it:
+                for ent in it:
+                    if not ent.name.isdigit():
+                        continue
+                    try:
+                        with open(f"/proc/{ent.name}/comm", encoding="utf-8", errors="ignore") as fh:
+                            c = fh.read().strip().lower()
+                            if c:
+                                comms.add(c)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return comms
+
+    def _poll_proc_watcher(self) -> bool:
+        """前台/后台进程感知自动切档（仅 auto 且插电时生效，不覆盖手动锁档与高温保护）。"""
+        wcfg = self.cfg.section("watcher") or {}
+        if not wcfg.get("enabled", False):
+            return True
+        if not self.engine.state.auto or self._thermal_prev_profile is not None:
+            return True
+        try:
+            if not self.engine.detect.ac_online():
+                if self._proc_prev_profile is not None:
+                    self._proc_prev_profile = None
+                return True
+            raw_list = wcfg.get("game_procs") or ["gamethread"]
+            targets = {str(p).strip().lower() for p in raw_list if str(p).strip()}
+            comms = self._scan_proc_comms()
+            matched = any(t in c for c in comms for t in targets)
+            target_prof = str(wcfg.get("game_profile", "game"))
+            cur_prof = self.engine.state.profile
+            if matched and cur_prof != target_prof and self._proc_prev_profile is None:
+                self._proc_prev_profile = cur_prof
+                log().info("进程感知命中，自动切档 %s -> %s", cur_prof, target_prof)
+                res = self.engine.apply(target_prof)
+                self._maybe_mux(res, trigger="watcher")
+                self._publish(res, trigger="watcher")
+            elif not matched and self._proc_prev_profile is not None:
+                prev = self._proc_prev_profile
+                self._proc_prev_profile = None
+                if cur_prof == target_prof:
+                    log().info("目标进程已退出，恢复 %s", prev)
+                    res = self.engine.apply(prev)
+                    self._maybe_mux(res, trigger="watcher")
+                    self._publish(res, trigger="watcher")
+        except Exception:  # noqa: BLE001
+            log().exception("进程感知切档异常")
+        return True
+
     def _poll_history(self) -> bool:
         """每分钟记一条：功耗/温度/档位/EC 模式，供长期观察与故障回溯。"""
         if not self.cfg.get("general.history", True):
@@ -554,10 +738,21 @@ class Daemon:
             log().exception("启动时应用 profile 失败")
 
         interval = int(self.cfg.get("general.poll_ms", 3000))
+        fan_interval = int(self.cfg.get("fan.interval_ms", 1500))
+        if self.cfg.get("fan.auto_curve", False):
+            try:
+                cpu_t, gpu_t = self._read_fan_temps()
+                st_fan = self.fan_ctl.start_curve("curve", cpu_t, gpu_t, self.engine.ec)
+                log().info("启动自动风扇曲线 %s：%s", self.fan_ctl.preset, st_fan.detail)
+            except Exception:  # noqa: BLE001
+                log().exception("启动自动风扇曲线失败")
+
         GLib.timeout_add(interval, self._poll_ac)
         GLib.timeout_add(interval, self._poll_ec_sync)
         GLib.timeout_add(interval, self._poll_gpu_guard)
         GLib.timeout_add(interval, self._poll_thermal)
+        GLib.timeout_add(interval, self._poll_proc_watcher)
+        GLib.timeout_add(fan_interval, self._poll_fan_curve)
         GLib.timeout_add_seconds(60, self._poll_history)
 
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -569,6 +764,8 @@ class Daemon:
 
     def _quit(self) -> bool:
         log().info("收到退出信号")
+        if self.fan_ctl.mode != "auto" and self.engine.ec.available:
+            self.fan_ctl.stop(self.engine.ec)
         self.loop.quit()
         return False
 

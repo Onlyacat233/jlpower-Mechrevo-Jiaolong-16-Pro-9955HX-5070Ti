@@ -1,0 +1,16 @@
+# 台架自检叠加配置（没有风扇/水泵/NTC 时用，构建时追加在 roles/*.defaults 之后）
+#
+# 用法（S3 水冷为例）：
+#   idf.py -B build/bench-s3 \
+#     -D SDKCONFIG=$PWD/build/bench-s3/sdkconfig \
+#     -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/roles/water.defaults;$PWD/roles/bench.defaults" \
+#     set-target esp32s3 build
+#
+# 如果板子只有一个 USB-Serial-JTAG 口看日志，再追加一行到本文件末尾：
+#   CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# 但进入 Step 4 前必须删掉——协议驱动要独占 USB-Serial-JTAG。
+
+CONFIG_COOLER_BENCH_SELFTEST=y
+CONFIG_COOLER_BENCH_SWEEP_PERIOD_MS=5000
+CONFIG_COOLER_BENCH_TACH_SIM_GPIO=10
+CONFIG_COOLER_BENCH_TACH_SIM_HZ=120

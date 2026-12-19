@@ -21,6 +21,12 @@ for c in "$_drm_sysfs"/card*-eDP-*; do
             /dev/dri/card*) export KWIN_DRM_DEVICES="$_card" ;;
         esac
         export KWIN_USE_OVERLAYS=0
+        if [ -r /usr/share/glvnd/egl_vendor.d/50_mesa.json ]; then
+            export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+        fi
+        if [ -r /usr/share/vulkan/icd.d/radeon_icd.json ]; then
+            export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+        fi
         break
     fi
 done
