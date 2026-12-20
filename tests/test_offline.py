@@ -1720,6 +1720,15 @@ class TestOpenRevoFeatures(unittest.TestCase):
             self.assertTrue(ok)
             m_send.assert_called_once()
 
+    def test_water_preset_fan_curve(self) -> None:
+        from jlpower.fan_curve import PRESET_CURVES, interpolate_pwm
+
+        pts = PRESET_CURVES["water"]
+        self.assertEqual(interpolate_pwm(50, pts), 0)
+        self.assertEqual(interpolate_pwm(60, pts), 0)
+        self.assertGreaterEqual(interpolate_pwm(68, pts), 40)
+        self.assertEqual(interpolate_pwm(90, pts), 200)
+
 
 if __name__ == "__main__":
     unittest.main()
