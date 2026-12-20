@@ -540,12 +540,12 @@ def build_pillar_lock_nut(cfg: dict) -> Mesh:
     )
 
 
-def build_pillar_screw_shaft(cfg: dict) -> Mesh:
+def build_pillar_screw_shaft(cfg: dict, travel_mm: float | None = None) -> Mesh:
     """M24x4 male screw shaft + 8-flat grip flange + top Ø15.4mm swivel pivot pin."""
     pl = cfg["pillars"]
     r_maj = pl["thread_major_d_mm"] * 0.5
     r_min = r_maj - pl["thread_depth_mm"]
-    travel = pl["shaft_travel_mm"]
+    travel = float(pl["shaft_travel_mm"] if travel_mm is None else travel_mm)
     pitch = pl["thread_pitch_mm"]
     z_collar = travel + 6.0
     z_top = z_collar + 8.0
@@ -588,6 +588,93 @@ def build_pillar_screw_shaft(cfg: dict) -> Mesh:
         sn = (s + 1) % ang_segs
         mesh.add_tri(c_bot, rings[0][sn], rings[0][s])
         mesh.add_tri(c_top, rings[-1][s], rings[-1][sn])
+    return mesh
+
+
+def build_pillar_ext_coupler(cfg: dict, body_h_mm: float, bore_depth_mm: float) -> Mesh:
+    """Stackable M24x4 male-to-female extension coupler compatible with 08/09/10/15.
+
+    Bottom 20 mm M24x4 male thread screws into 08/15 or a lower coupler; the rigid fluted
+    column adds `body_h_mm` net height; top blind M24x4 female bore (`bore_depth_mm`)
+    accepts `09_pillar_screw_shaft` or another coupler. 45-deg flare prints support-free.
+    """
+    pl = cfg["pillars"]
+    pitch = pl["thread_pitch_mm"]
+    clr = pl["thread_clearance_mm"]
+    depth = pl["thread_depth_mm"]
+    r_m_maj = pl["thread_major_d_mm"] * 0.5
+    r_m_min = r_m_maj - depth
+    r_f_maj = r_m_maj + clr
+    r_f_min = r_f_maj - depth
+
+    male_h = 20.0
+    flare_h = 5.0
+    z_top = male_h + body_h_mm
+    z_floor = z_top - bore_depth_mm
+    assert z_floor >= male_h + 4.0, "solid waist below bore too thin"
+
+    ang_segs = 64
+    nz_m = max(8, int(round(male_h / pitch * 16)))
+    zs_out = [male_h * (k / nz_m) for k in range(nz_m)] + [
+        male_h, male_h + 1.0, male_h + flare_h, z_top - 1.0, z_top
+    ]
+    nz_f = max(8, int(round(bore_depth_mm / pitch * 16)))
+    zs_in = [z_floor + bore_depth_mm * (k / nz_f) for k in range(nz_f + 1)]
+
+    mesh = Mesh()
+    out_rings: list[list[int]] = []
+    for z in zs_out:
+        row: list[int] = []
+        for s in range(ang_segs):
+            th = 2.0 * math.pi * s / ang_segs
+            if z <= male_h + 1e-6:
+                taper = 1.0
+                if z < 2.2:
+                    taper = max(0.0, z / 2.2)
+                elif male_h - z < 1.8:
+                    taper = max(0.0, (male_h - z) / 1.8)
+                r = r_m_min + (r_m_maj - r_m_min) * _thread_profile(z / pitch - s / ang_segs) * taper
+            elif z < male_h + flare_h - 1e-6:
+                t = (z - male_h) / flare_h
+                r_body = 16.5 + 0.8 * math.cos(8 * th)
+                r = r_m_min * (1.0 - t) + r_body * t
+            else:
+                chamf = 0.7 if z > z_top - 0.5 else 0.0
+                r = 16.5 + 0.8 * math.cos(8 * th) - chamf
+            row.append(mesh.add_v(r * math.cos(th), r * math.sin(th), z))
+        out_rings.append(row)
+
+    in_rings: list[list[int]] = []
+    for z in zs_in:
+        taper = 1.0
+        if z - z_floor < 2.0:
+            taper = max(0.0, (z - z_floor) / 2.0)
+        elif z_top - z < 2.0:
+            taper = max(0.0, (z_top - z) / 2.0)
+        row = []
+        for s in range(ang_segs):
+            th = 2.0 * math.pi * s / ang_segs
+            r = r_f_maj - (r_f_maj - r_f_min) * (1.0 - _thread_profile((z - z_floor) / pitch - s / ang_segs)) * taper
+            row.append(mesh.add_v(r * math.cos(th), r * math.sin(th), z))
+        in_rings.append(row)
+
+    for k in range(len(out_rings) - 1):
+        for s in range(ang_segs):
+            sn = (s + 1) % ang_segs
+            mesh.add_quad(out_rings[k][s], out_rings[k][sn], out_rings[k + 1][sn], out_rings[k + 1][s])
+
+    for k in range(len(in_rings) - 1):
+        for s in range(ang_segs):
+            sn = (s + 1) % ang_segs
+            mesh.add_quad(in_rings[k][s], in_rings[k + 1][s], in_rings[k + 1][sn], in_rings[k][sn])
+
+    c_bot = mesh.add_v(0.0, 0.0, 0.0)
+    c_bore_bot = mesh.add_v(0.0, 0.0, z_floor)
+    for s in range(ang_segs):
+        sn = (s + 1) % ang_segs
+        mesh.add_tri(c_bot, out_rings[0][sn], out_rings[0][s])
+        mesh.add_tri(c_bore_bot, in_rings[0][s], in_rings[0][sn])
+        mesh.add_quad(out_rings[-1][s], out_rings[-1][sn], in_rings[-1][sn], in_rings[-1][s])
     return mesh
 
 
@@ -1038,6 +1125,9 @@ def generate_all(cfg_path: Path, out_dir: Path) -> None:
         ("16_cooler_stand_foot_pad_tpu.stl", build_cooler_stand_foot_pad(cfg)),
         ("17_desk_rocker_foot_tpu.stl", build_desk_rocker_foot(cfg)),
         ("18_m4_thumb_knob.stl", build_m4_thumb_knob(cfg)),
+        ("19_pillar_ext_28mm.stl", build_pillar_ext_coupler(cfg, 28.0, 24.0)),
+        ("20_pillar_ext_56mm.stl", build_pillar_ext_coupler(cfg, 56.0, 50.0)),
+        ("21_pillar_screw_shaft_72mm.stl", build_pillar_screw_shaft(cfg, 72.0)),
     ]
     print(f"Generating STLs into {out_dir} from {cfg_path.name}:")
     for fname, mesh in parts:

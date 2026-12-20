@@ -372,6 +372,16 @@ def main() -> None:
             ],
             None,
         ),
+        (
+            "Plate5_PETG_18cm加高套件.3mf",
+            "0-18cm 串联加高套件：兼容现有08/09/10/11/14/15/17，4柱通用 (19x4 + 20x12 + 21x4)",
+            [
+                PartSpec("19_pillar_ext_28mm.stl", qty=4),
+                PartSpec("20_pillar_ext_56mm.stl", qty=12),
+                PartSpec("21_pillar_screw_shaft_72mm.stl", qty=4),
+            ],
+            None,
+        ),
     ]
 
     print(f"Exporting 3MF plates into {out_dir}:")
