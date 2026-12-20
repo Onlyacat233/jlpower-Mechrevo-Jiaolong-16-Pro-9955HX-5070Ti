@@ -1669,6 +1669,10 @@ class TestOpenRevoFeatures(unittest.TestCase):
                 self.assertTrue(st_kbd.ok)
                 self.assertEqual((p / "brightness").read_text(encoding="utf-8").strip(), "3")
                 self.assertEqual((p / "multi_intensity").read_text(encoding="utf-8").strip(), "10 20 30")
+                (p / "multi_max_intensity").write_text("50 50 50\n", encoding="utf-8")
+                st_scaled = KbdBackend.set_backlight(None, [255, 128, 0])
+                self.assertTrue(st_scaled.ok)
+                self.assertEqual((p / "multi_intensity").read_text(encoding="utf-8").strip(), "50 25 0")
 
     def test_daemon_proc_watcher_auto_switch(self) -> None:
         d = Daemon(str(ROOT / "etc"))

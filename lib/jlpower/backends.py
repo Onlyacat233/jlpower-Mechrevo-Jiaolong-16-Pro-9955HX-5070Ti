@@ -426,46 +426,82 @@ class ECBackend:
 
 # ============================================================== KBD ==========
 class KbdBackend:
-    """Uniwill 多彩键盘背光与状态灯条（/sys/class/leds/uniwill:multicolor:*）。"""
+    """Uniwill 键盘背光与状态灯条（支持 uniwill:rgb / multicolor / white）。"""
 
-    KBD_DIR = "/sys/class/leds/uniwill:multicolor:kbd_backlight"
+    KBD_DIR = "/sys/class/leds/uniwill:rgb:kbd_backlight"
+    KBD_FALLBACK_DIRS = (
+        "/sys/class/leds/uniwill:rgb:kbd_backlight",
+        "/sys/class/leds/uniwill:multicolor:kbd_backlight",
+        "/sys/class/leds/uniwill:white:kbd_backlight",
+    )
     STATUS_DIR = "/sys/class/leds/uniwill:multicolor:status"
 
     @classmethod
+    def _resolve_dir(cls) -> str | None:
+        if os.path.isdir(cls.KBD_DIR):
+            return cls.KBD_DIR
+        for d in cls.KBD_FALLBACK_DIRS:
+            if os.path.isdir(d):
+                return d
+        return None
+
+    @staticmethod
+    def _read_max_intensity(kbd_dir: str) -> list[int] | None:
+        try:
+            vals = [int(x) for x in read_text(f"{kbd_dir}/multi_max_intensity").split()[:3]]
+            return vals if len(vals) == 3 and all(v > 0 for v in vals) else None
+        except (OSError, ValueError):
+            return None
+
+    @classmethod
     def status(cls) -> dict[str, Any]:
-        if not os.path.isdir(cls.KBD_DIR):
+        kbd_dir = cls._resolve_dir()
+        if not kbd_dir:
             return {"available": False}
-        out: dict[str, Any] = {"available": True}
+        out: dict[str, Any] = {"available": True, "path": kbd_dir}
         for key, fname in (("brightness", "brightness"), ("max_brightness", "max_brightness")):
             try:
-                out[key] = int(read_text(f"{cls.KBD_DIR}/{fname}"))
+                out[key] = int(read_text(f"{kbd_dir}/{fname}"))
             except (OSError, ValueError):
                 out[key] = None
         try:
-            out["rgb"] = [int(x) for x in read_text(f"{cls.KBD_DIR}/multi_intensity").split()[:3]]
+            out["rgb"] = [int(x) for x in read_text(f"{kbd_dir}/multi_intensity").split()[:3]]
         except (OSError, ValueError):
             out["rgb"] = None
+        max_i = cls._read_max_intensity(kbd_dir)
+        if max_i is not None:
+            out["max_intensity"] = max_i
         return out
 
     @classmethod
     def set_backlight(cls, brightness: int | None = None, rgb: list[int] | tuple[int, int, int] | None = None) -> Step:
         name = "KBD.backlight"
-        if not os.path.isdir(cls.KBD_DIR):
+        kbd_dir = cls._resolve_dir()
+        if not kbd_dir:
             return Step(name, True, "无 uniwill 键盘背光节点", skipped=True)
         parts: list[str] = []
         try:
             if rgb is not None:
-                vals = [clamp(int(c), 0, 255) for c in rgb[:3]]
-                if len(vals) == 3:
-                    write_text(f"{cls.KBD_DIR}/multi_intensity", f"{vals[0]} {vals[1]} {vals[2]}")
+                raw = [clamp(int(c), 0, 255) for c in rgb[:3]]
+                if len(raw) == 3:
+                    max_i = cls._read_max_intensity(kbd_dir)
+                    if max_i is not None:
+                        # 兼容 0..255 标准 RGB（如 QColorDialog）与原生 0..50 刻度
+                        if any(raw[i] > max_i[i] for i in range(3)):
+                            vals = [clamp(round(raw[i] * max_i[i] / 255.0), 0, max_i[i]) for i in range(3)]
+                        else:
+                            vals = [clamp(raw[i], 0, max_i[i]) for i in range(3)]
+                    else:
+                        vals = raw
+                    write_text(f"{kbd_dir}/multi_intensity", f"{vals[0]} {vals[1]} {vals[2]}")
                     parts.append(f"rgb={vals[0]},{vals[1]},{vals[2]}")
             if brightness is not None:
                 try:
-                    mx = int(read_text(f"{cls.KBD_DIR}/max_brightness"))
+                    mx = int(read_text(f"{kbd_dir}/max_brightness"))
                 except (OSError, ValueError):
                     mx = 4
                 b = clamp(int(brightness), 0, mx)
-                write_text(f"{cls.KBD_DIR}/brightness", str(b))
+                write_text(f"{kbd_dir}/brightness", str(b))
                 parts.append(f"brightness={b}/{mx}")
         except OSError as exc:
             return Step(name, False, str(exc))
