@@ -3,7 +3,7 @@
 
 import pathlib
 
-PROFILES = ["game", "ai", "office", "battery", "silent", "present"]
+PROFILES = ["game", "ai", "office", "battery", "silent", "present", "dorm", "dorm_game", "unlimited"]
 MUX_MODES = ["status", "snapshot", "diff", "direct", "hybrid", "restore"]
 
 SPEC = {
@@ -19,7 +19,16 @@ SPEC = {
                         "opts": [("-y", "--yes", "跳过交互确认")]},
             "reload":  {"desc": "重新加载 /etc/jlpower 配置", "args": []},
             "selftest": {"desc": "一键自检所有通道", "args": []},
-            "fan": {"desc": "风扇档位", "args": ["quiet", "normal", "max", "auto", "show"]},
+            "fan": {"desc": "手动风扇与温控曲线",
+                    "args": ["curve", "water", "quiet", "balanced", "cool", "normal", "max", "auto", "show"]},
+            "kbd": {"desc": "键盘背光控制",
+                    "args": ["status", "off", "0", "1", "2", "3", "4", "rgb"]},
+            "battery-limit": {"desc": "硬件电池限充",
+                              "args": ["status", "off", "0", "60", "80", "90", "100"]},
+            "switch": {"desc": "EC 辅助开关",
+                       "args": ["status", "fn_lock", "camera_cutoff", "ac_recovery", "on", "off"]},
+            "smu": {"desc": "AMD SMU CO / Curve Shaper",
+                    "args": ["co", "shaper", "min", "low", "med", "high", "max", "clear"]},
             "history": {"desc": "查看功耗/温度历史", "args": [],
                         "opts": [("--hours", None, "只看最近 N 小时"),
                                  ("--tail", None, "打印最后 N 条"),
@@ -27,12 +36,15 @@ SPEC = {
             "profile": {"desc": "切换到指定档位", "args": PROFILES},
             "mux":     {"desc": "显卡模式（独显直连/混合，需重启）", "args": MUX_MODES,
                         "opts": [("-y", "--yes", "跳过交互确认")]},
-            "game":    {"desc": "游戏 / 重载档", "args": []},
-            "ai":      {"desc": "AI / 渲染档", "args": []},
-            "office":  {"desc": "插电办公档", "args": []},
-            "battery": {"desc": "拔电续航档", "args": []},
-            "silent":  {"desc": "夜深静音档", "args": []},
-            "present": {"desc": "会议 / 演示档", "args": []},
+            "game":      {"desc": "游戏 / 重载档", "args": []},
+            "ai":        {"desc": "AI / 渲染档", "args": []},
+            "office":    {"desc": "插电办公档", "args": []},
+            "battery":   {"desc": "拔电续航档", "args": []},
+            "silent":    {"desc": "夜深静音档", "args": []},
+            "present":   {"desc": "会议 / 演示档", "args": []},
+            "dorm":      {"desc": "宿舍日常档", "args": []},
+            "dorm_game": {"desc": "宿舍游戏档", "args": []},
+            "unlimited": {"desc": "极限解锁档", "args": []},
         },
     },
     "jlpower-tune": {
@@ -81,6 +93,32 @@ SPEC = {
     },
     "jlpowerd": {"desc": "功耗守护进程（systemd 调用）", "opts": [("--etc", None, "配置目录")], "subs": {}},
     "jlpower-user": {"desc": "会话总线转发器（自启动）", "opts": [("-h", "--help", "显示帮助")], "subs": {}},
+    "jlpower-gui": {"desc": "蛟龙控制面板（PySide6 + PyQtGraph）", "opts": [("-h", "--help", "显示帮助")], "subs": {}},
+    "jlpower-vf": {
+        "desc": "NVIDIA V/F 曲线工具",
+        "opts": [("--etc", None, "配置目录"), ("-h", "--help", "显示帮助")],
+        "subs": {
+            "dump": {"desc": "只读导出当前 V/F 曲线", "args": [],
+                     "opts": [("--json", None, "输出 JSON")]},
+            "preview": {"desc": "预览档位分段 V/F 规划结果", "args": PROFILES},
+            "apply": {"desc": "应用指定档位 V/F 曲线（需 root）", "args": PROFILES},
+            "reset": {"desc": "清零 V/F 曲线偏移（需 root）", "args": []},
+        },
+    },
+    "jlpower-acpi-patch": {
+        "desc": "Arch UKI acpi_override SSDT 补丁工具",
+        "opts": [("-h", "--help", "显示帮助")],
+        "subs": {
+            "status": {"desc": "查看当前 acpi_override 与内核加载状态", "args": []},
+            "build": {"desc": "反编译、打补丁、输出 diff 并编译校验",
+                      "args": ["audio", "d3cold", "all"],
+                      "opts": [("--only", None, "只构建指定补丁"), ("--out", None, "输出目录")]},
+            "install": {"desc": "构建并安装 .aml 到 acpi_override 并重建 UKI",
+                        "args": ["audio", "d3cold", "all"],
+                        "opts": [("--only", None, "只安装指定补丁")]},
+            "rollback": {"desc": "移除补丁与 hook 并重建 UKI", "args": []},
+        },
+    },
     "vram-swap": {
         "desc": "按需借用显存作二线 Swap（应急）",
         "opts": [("-h", "--help", "显示帮助")],

@@ -1,0 +1,22 @@
+#compdef jlpower-gui
+# jlpower-gui —— 蛟龙控制面板（PySide6 + PyQtGraph）（jlpower 自动生成）
+
+_jlpower_gui() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+
+        )
+        _describe -t commands "jlpower-gui" subcmds
+        ;;
+    esac
+}
+
+_jlpower_gui "$@"

@@ -3,12 +3,15 @@
 
 用法速查：
   jlpower status                 看当前状态
-  jlpower game                   切到游戏档（也可 ai/office/battery/silent/present）
+  jlpower game                   切到游戏档（也可 ai/office/battery/silent/present/dorm/dorm_game/unlimited）
   jlpower auto                   按插电状态自动选档
   jlpower restore                回到出厂安全状态
-  jlpower mux                    看显卡模式
-  jlpower mux hybrid             写 EFI 变量切混合（会问是否重启）
-  jlpower mux restore            从备份恢复
+  jlpower fan curve water        启用水冷低温停转曲线（quiet|water|balanced|cool）
+  jlpower kbd 2 0 255 255        设键盘背光亮度 0-4 与 RGB 颜色
+  jlpower battery-limit 80       设硬件电池限充百分比（0/off 解除）
+  jlpower switch status          查看/切换 EC 辅助开关（fn_lock/camera_cutoff/ac_recovery）
+  jlpower smu co                 查看 AMD SMU CO / 设置 Curve Shaper
+  jlpower mux                    看显卡模式（direct/hybrid/snapshot/diff/restore）
   jlpower list                   列出所有档位
 """
 
@@ -324,10 +327,10 @@ def cmd_fan(cli, args) -> int:
         print(f"温度      Tctl {st.get('thermals', {}).get('cpu_Tctl', '—')}℃")
         print()
         print("用法: jlpower fan <命令>")
-        print("  curve [quiet|balanced|cool|JSON]  启用连续温控曲线（0-200 PWM，不屏蔽物理键）")
-        print("  <0..200> | <0..100%> [GPU]        直设双风扇 PWM（如 70 / 50% / 70 90，0=停转）")
-        print("  quiet | normal | max              切换 EC 原厂曲线档（约 3100/3700/4600 RPM）")
-        print("  auto                              退出自定义曲线/定速，交还 EC 自动")
+        print("  curve [quiet|water|balanced|cool|JSON]  启用连续温控曲线（0-200 PWM，不屏蔽物理键）")
+        print("  <0..200> | <0..100%> [GPU]              直设双风扇 PWM（如 70 / 50% / 70 90，0=停转）")
+        print("  quiet | normal | max                    切换 EC 原厂曲线档（约 3100/3700/4600 RPM）")
+        print("  auto                                    退出自定义曲线/定速，交还 EC 自动")
         return 0
     if head == "auto":
         res = cli.set_fan("auto")
@@ -453,33 +456,69 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="跳过交互确认")
     sub.add_parser("reload", help="重新加载配置")
     sub.add_parser("selftest", help="一键自检所有通道")
-    p_fan = sub.add_parser("fan", help="手动风扇与温控曲线")
-    p_fan.add_argument("value", nargs="*", default=[],
-                       help="curve [quiet|balanced|cool] | <0-200|0-100%%> | quiet | normal | max | auto | show")
+    p_fan = sub.add_parser(
+        "fan",
+        help="手动风扇与温控曲线",
+        description=(
+            "手动风扇与连续温控曲线控制（不屏蔽物理性能切换键）：\n"
+            "  curve [quiet|water|balanced|cool|JSON]  启用连续温控曲线（water 支持低温 0 RPM 停转）\n"
+            "  <0..200> | <0..100%> [GPU]              固定双风扇 PWM（0=停转）\n"
+            "  quiet | normal | max                    切换 EC 原厂风扇档位\n"
+            "  auto | show                             恢复 EC 自动控制 / 查看当前风扇状态"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_fan.add_argument(
+        "value",
+        nargs="*",
+        default=[],
+        help="curve [quiet|water|balanced|cool|JSON] | <0-200|0-100%%> | quiet | normal | max | auto | show",
+    )
     p_hist = sub.add_parser("history", help="查看功耗/温度历史")
     p_hist.add_argument("--hours", type=int, default=24, help="只看最近 N 小时")
     p_hist.add_argument("--tail", type=int, default=20, help="打印最后 N 条")
     p_hist.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_prof = sub.add_parser("profile", help="切换到指定档位")
-    p_prof.add_argument("name")
+    p_prof.add_argument("name", help="档位名（可用 jlpower list 查看）")
 
-    p_mux = sub.add_parser("mux", help="显卡模式 direct/hybrid/restore/status")
-    p_mux.add_argument("mode", nargs="?", default="status")
+    p_mux = sub.add_parser("mux", help="显卡模式 direct/hybrid/snapshot/diff/restore/status")
+    p_mux.add_argument("mode", nargs="?", default="status", help="status | snapshot | diff | direct | hybrid | restore")
     p_mux.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS, help="跳过交互确认")
 
-    p_kbd = sub.add_parser("kbd", help="键盘背光 <0-4|off|status|rgb R G B>")
-    p_kbd.add_argument("args", nargs="*", default=["status"])
+    p_kbd = sub.add_parser(
+        "kbd",
+        help="键盘背光 <0-4|off|status|rgb R G B>",
+        description=(
+            "控制 Uniwill 键盘背光亮度与 RGB 颜色：\n"
+            "  jlpower kbd status               查看背光节点与当前亮度/RGB\n"
+            "  jlpower kbd <0-4|off>            设置亮度（0=关闭，4=最亮）\n"
+            "  jlpower kbd rgb <R> <G> <B>      设置颜色（支持 0-255 标准 RGB 或 0-50 原生刻度）\n"
+            "  jlpower kbd <0-4> <R> <G> <B>    同时设置亮度与 RGB 颜色"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_kbd.add_argument("args", nargs="*", default=["status"], help="<0-4|off|status|rgb R G B|<0-4> R G B>")
 
-    p_blim = sub.add_parser("battery-limit", help="硬件电池限充 <0|50-100|status>")
-    p_blim.add_argument("value", nargs="?", default="status")
+    p_blim = sub.add_parser("battery-limit", help="硬件电池限充 <0|50-100|off|status>")
+    p_blim.add_argument("value", nargs="?", default="status", help="0 / off 解除限充，或 50-100 停充百分比，或 status")
 
     p_sw = sub.add_parser("switch", help="EC 辅助开关 <fn_lock|camera_cutoff|ac_recovery|status> [on|off]")
-    p_sw.add_argument("name", nargs="?", default="status")
-    p_sw.add_argument("state", nargs="?", default="")
+    p_sw.add_argument("name", nargs="?", default="status", help="fn_lock | camera_cutoff | ac_recovery | status")
+    p_sw.add_argument("state", nargs="?", default="", help="on | off")
 
-    p_smu = sub.add_parser("smu", help="AMD SMU: co | shaper <min|low|med|high|max|clear> [lo] [med] [hi]")
-    p_smu.add_argument("args", nargs="*", default=["co"])
+    p_smu = sub.add_parser(
+        "smu",
+        help="AMD SMU: co | shaper <min|low|med|high|max|clear> [lo] [med] [hi]",
+        description=(
+            "AMD SMU 调优与只读查询：\n"
+            "  jlpower smu co                                  读取当前各核心 CO 偏移\n"
+            "  jlpower smu shaper <tier> <low> [med] [high]    设置 Curve Shaper（tier: min/low/med/high/max）\n"
+            "  jlpower smu shaper clear                        清空 Curve Shaper 偏移"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_smu.add_argument("args", nargs="*", default=["co"], help="co | shaper <tier> <low> [med] [high] | shaper clear")
 
     for s in SHORTCUTS:
         sub.add_parser(s, help=f"切到 {s} 档")

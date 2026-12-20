@@ -2,7 +2,7 @@
 _jlpower() {
     local cur prev words cword
     _init_completion || return
-    local subs="status list auto restore reload selftest fan history profile mux game ai office battery silent present"
+    local subs="status list auto restore reload selftest fan kbd battery-limit switch smu history profile mux game ai office battery silent present dorm dorm_game unlimited"
     local opts="--json --yes --help"
     if [[ $cword -le 1 ]]; then
         COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
@@ -10,9 +10,13 @@ _jlpower() {
     fi
     case "${words[1]}" in
         restore) COMPREPLY=($(compgen -W "--yes" -- "$cur")) ;;
-        fan) COMPREPLY=($(compgen -W "quiet normal max auto show" -- "$cur")) ;;
+        fan) COMPREPLY=($(compgen -W "curve water quiet balanced cool normal max auto show" -- "$cur")) ;;
+        kbd) COMPREPLY=($(compgen -W "status off 0 1 2 3 4 rgb" -- "$cur")) ;;
+        battery-limit) COMPREPLY=($(compgen -W "status off 0 60 80 90 100" -- "$cur")) ;;
+        switch) COMPREPLY=($(compgen -W "status fn_lock camera_cutoff ac_recovery on off" -- "$cur")) ;;
+        smu) COMPREPLY=($(compgen -W "co shaper min low med high max clear" -- "$cur")) ;;
         history) COMPREPLY=($(compgen -W "--hours --tail --json" -- "$cur")) ;;
-        profile) COMPREPLY=($(compgen -W "game ai office battery silent present" -- "$cur")) ;;
+        profile) COMPREPLY=($(compgen -W "game ai office battery silent present dorm dorm_game unlimited" -- "$cur")) ;;
         mux) COMPREPLY=($(compgen -W "status snapshot diff direct hybrid restore --yes" -- "$cur")) ;;
         *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
     esac

@@ -1,0 +1,33 @@
+#compdef jlpower-vf
+# jlpower-vf —— NVIDIA V/F 曲线工具（jlpower 自动生成）
+
+_jlpower_vf() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s -A '-*' \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+    '--etc[配置目录]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+            'dump:只读导出当前 V/F 曲线'
+            'preview:预览档位分段 V/F 规划结果'
+            'apply:应用指定档位 V/F 曲线（需 root）'
+            'reset:清零 V/F 曲线偏移（需 root）'
+        )
+        _describe -t commands "jlpower-vf" subcmds
+        ;;
+    args)
+        case $words[1] in
+        dump) compadd -- --json ;;
+        preview) compadd -- game ai office battery silent present dorm dorm_game unlimited ;;
+        apply) compadd -- game ai office battery silent present dorm dorm_game unlimited ;;
+        esac
+        ;;
+    esac
+}
+
+_jlpower_vf "$@"
