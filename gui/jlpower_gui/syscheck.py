@@ -220,6 +220,29 @@ def check_nvme_kyber(block_root: Path = Path("/sys/block")) -> CheckItem:
     )
 
 
+def check_ryzen_pmtable(
+    sysfs_dir: Path = Path("/sys/kernel/ryzen_pmtable"),
+    hwmon_root: Path = Path("/sys/class/hwmon"),
+) -> CheckItem:
+    ver = _read_text(Path(sysfs_dir) / "pm_table_version")
+    size = _read_text(Path(sysfs_dir) / "pm_table_size")
+    hw = _find_hwmon(hwmon_root, "ryzen_pmtable")
+    if ver and (Path(sysfs_dir) / "pm_table").exists():
+        hw_tag = f" + {hw.name}" if hw else ""
+        return CheckItem(
+            "ryzen_pmtable",
+            "Fire Range PM Table",
+            "ok",
+            f"ryzen_pmtable 已就绪（ver={ver}, size={size or '?'}B{hw_tag}，非 root 可读）",
+        )
+    return CheckItem(
+        "ryzen_pmtable",
+        "Fire Range PM Table",
+        "info",
+        "未加载 ryzen_pmtable（可选增强模块：提供逐核温度/电压与分轨功耗）",
+    )
+
+
 def run_self_check(
     *,
     hwmon_root: Path = Path("/sys/class/hwmon"),
@@ -229,9 +252,11 @@ def run_self_check(
     sysctl_path: Path = Path("/proc/sys/net/ipv4/tcp_congestion_control"),
     bbr_module_root: Path = Path("/sys/module/tcp_bbr"),
     block_root: Path = Path("/sys/block"),
+    pmtable_dir: Path = Path("/sys/kernel/ryzen_pmtable"),
 ) -> list[CheckItem]:
     return [
         check_zenergy(hwmon_root),
+        check_ryzen_pmtable(pmtable_dir, hwmon_root),
         check_uniwill_guard(module_dir, probe_path, config_path),
         check_tcp_bbr(sysctl_path, bbr_module_root),
         check_nvme_kyber(block_root),

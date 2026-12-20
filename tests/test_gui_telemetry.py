@@ -367,6 +367,58 @@ class TestSensors(unittest.TestCase):
             third = collector.collect(now_mono=15.5, now_wall=15.5)
             self.assertEqual(third["nvme"][0]["temp_c"], 45.0)
 
+    def test_ryzen_pmtable_hwmon_and_syscheck(self) -> None:
+        from jlpower_gui.syscheck import check_ryzen_pmtable
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = _make_paths(Path(td), "D3cold")
+            hw = paths.hwmon_root / "hwmon8"
+            hw.mkdir(parents=True, exist_ok=True)
+            (hw / "name").write_text("ryzen_pmtable", encoding="utf-8")
+            (hw / "power1_input").write_text("25400000", encoding="utf-8")
+            (hw / "power2_input").write_text("11200000", encoding="utf-8")
+            (hw / "power3_input").write_text("5300000", encoding="utf-8")
+            (hw / "power4_input").write_text("6100000", encoding="utf-8")
+            (hw / "power5_input").write_text("1800000", encoding="utf-8")
+            (hw / "in0_input").write_text("1350", encoding="utf-8")
+            (hw / "in1_input").write_text("980", encoding="utf-8")
+
+            collector = TelemetryCollector(paths, mux="hybrid")
+            snap = collector.collect(now_mono=10.0, now_wall=10.0)
+            self.assertEqual(
+                snap["pmtable"],
+                {
+                    "pkg_w": 25.4,
+                    "vddcr_vdd_w": 11.2,
+                    "vddcr_soc_w": 5.3,
+                    "vdd_misc_w": 6.1,
+                    "vddio_mem_w": 1.8,
+                    "vcore_peak_v": 1.35,
+                    "vcore_avg_v": 0.98,
+                },
+            )
+
+            # syscheck 在 hwmon8 存在时应报告 hwmon8
+            sysfs_dir = Path(td) / "ryzen_pmtable"
+            self.assertEqual(check_ryzen_pmtable(sysfs_dir, paths.hwmon_root).status, "info")
+            sysfs_dir.mkdir()
+            (sysfs_dir / "pm_table_version").write_text("0x00621202\n", encoding="utf-8")
+            (sysfs_dir / "pm_table_size").write_text("2452\n", encoding="utf-8")
+            (sysfs_dir / "pm_table").write_bytes(b"\x00" * 16)
+            ok_item = check_ryzen_pmtable(sysfs_dir, paths.hwmon_root)
+            self.assertEqual(ok_item.status, "ok")
+            self.assertIn("hwmon8", ok_item.detail)
+
+            # inf 过滤 & 热卸载后缓存失效重扫校验
+            (hw / "power3_input").write_text("inf", encoding="utf-8")
+            snap_inf = collector.collect(now_mono=11.0, now_wall=11.0)
+            self.assertNotIn("vddcr_soc_w", snap_inf["pmtable"])
+            for item in hw.iterdir():
+                item.unlink()
+            hw.rmdir()
+            snap_gone = collector.collect(now_mono=12.0, now_wall=12.0)
+            self.assertEqual(snap_gone["pmtable"], {})
+
 
 class TestDashboardProfiles(unittest.TestCase):
     def test_repo_profiles_include_all_eight_and_tags(self) -> None:

@@ -344,6 +344,25 @@ class DashboardPage(QWidget):
         self._metrics["wall"].set_value(_fmt(_num(data.get("wall_w")), 1))
         self._metrics["pkg"].set_value(_fmt(_num(cpu.get("pkg_w")), 1))
         self._metrics["core"].set_value(_fmt(_num(cpu.get("core_w")), 1))
+        pmt = data.get("pmtable") if isinstance(data.get("pmtable"), dict) else {}
+        pkg_parts: list[str] = []
+        soc_w = _num(pmt.get("vddcr_soc_w"))
+        misc_w = _num(pmt.get("vdd_misc_w"))
+        if soc_w is not None:
+            pkg_parts.append(f"SoC {soc_w:.1f}W")
+        if misc_w is not None:
+            pkg_parts.append(f"Misc {misc_w:.1f}W")
+        self._metrics["pkg"].set_subtitle(" · ".join(pkg_parts))
+
+        vc_avg = _num(pmt.get("vcore_avg_v"))
+        vc_pk = _num(pmt.get("vcore_peak_v"))
+        if vc_avg is not None:
+            vc_sub = f"Vcore {vc_avg:.3f}V"
+            if vc_pk is not None:
+                vc_sub += f" (峰 {vc_pk:.3f}V)"
+            self._metrics["core"].set_subtitle(vc_sub)
+        else:
+            self._metrics["core"].set_subtitle("")
 
         dgpu_card = self._metrics["dgpu"]
         if dgpu_sleeping:

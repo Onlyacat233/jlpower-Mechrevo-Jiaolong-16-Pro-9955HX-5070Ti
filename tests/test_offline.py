@@ -1761,6 +1761,80 @@ class TestOpenRevoFeatures(unittest.TestCase):
         self.assertIn("0..100%", fan_help)
         self.assertNotIn("0..100%%", fan_help)
 
+    def test_pmtable_backend_parse_and_meta(self) -> None:
+        import struct
+        import tempfile
+        from jlpower.amd_smu import PmTableBackend, SmnMailbox
+
+        buf = bytearray(0x994)
+        struct.pack_into("<f", buf, 0x0008, 85.0)
+        struct.pack_into("<f", buf, 0x000C, 32.5)
+        struct.pack_into("<f", buf, 0x0028, 95.0)
+        struct.pack_into("<f", buf, 0x002C, 67.25)
+        struct.pack_into("<f", buf, 0x0048, 1.36)
+        struct.pack_into("<f", buf, 0x004C, 1.05)
+        struct.pack_into("<f", buf, 0x0050, 18.4)
+        struct.pack_into("<f", buf, 0x0054, 5.2)
+        struct.pack_into("<f", buf, 0x0058, 6.1)
+        struct.pack_into("<f", buf, 0x005C, 1.9)
+        struct.pack_into("<f", buf, 0x04B4, 3.75)
+        struct.pack_into("<f", buf, 0x04F4, 1.18)
+        struct.pack_into("<f", buf, 0x0534, 66.5)
+        struct.pack_into("<f", buf, 0x0574, 4.95)
+        struct.pack_into("<f", buf, 0x05F4, 88.2)
+        struct.pack_into("<f", buf, 0x0634, 11.8)
+        struct.pack_into("<f", buf, 0x094C, 66.0)
+        struct.pack_into("<f", buf, 0x0950, 48.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "smu_version").write_text("4.98.26.0\n", encoding="utf-8")
+            (p / "pm_table_version").write_text("0x00621202\n", encoding="utf-8")
+            (p / "pm_table_size").write_text("2452\n", encoding="utf-8")
+            (p / "min_interval_ms").write_text("250\n", encoding="utf-8")
+            (p / "pm_table").write_bytes(bytes(buf))
+
+            snap = PmTableBackend.read_snapshot(str(p))
+            self.assertIsNotNone(snap)
+            self.assertTrue(snap["supported"])
+            self.assertEqual(snap["pkg_w"], 32.5)
+            self.assertEqual(snap["vddcr_soc_w"], 5.2)
+            self.assertEqual(snap["vcore_avg_v"], 1.05)
+            self.assertEqual(len(snap["cores"]), 16)
+            self.assertEqual(snap["cores"][0]["temp_c"], 66.5)
+            self.assertEqual(snap["cores"][0]["freq_ghz"], 4.95)
+
+            summary = PmTableBackend.read_summary(str(p))
+            self.assertTrue(summary["available"])
+            self.assertEqual(summary["tccd1_c"], 66.0)
+            self.assertNotIn("cores", summary)
+
+            # 未知或缺失表版本保护
+            (p / "pm_table_version").write_text("0x00629999\n", encoding="utf-8")
+            bad_snap = PmTableBackend.read_snapshot(str(p))
+            self.assertFalse(bad_snap["supported"])
+            self.assertFalse(PmTableBackend.read_summary(str(p))["available"])
+
+            (p / "pm_table_version").unlink()
+            missing_ver_snap = PmTableBackend.read_snapshot(str(p))
+            self.assertFalse(missing_ver_snap["supported"])
+
+            # smn_transaction 暂停/恢复 paused 开关校验
+            from jlpower.amd_smu import smn_transaction
+            lk_path = p / "smn.lock"
+            pause_path = p / "paused"
+            pause_path.write_text("0\n", encoding="utf-8")
+            with smn_transaction(str(lk_path), str(pause_path)):
+                self.assertEqual(pause_path.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(pause_path.read_text(encoding="utf-8").strip(), "0")
+
+        # send_rsmu 多参数兼容校验
+        mb = SmnMailbox()
+        with patch.object(mb, "send_rsmu_full", return_value=(1, [0x1ed80000, 0x4, 0, 0, 0, 0])) as m_full:
+            rsp, out0 = mb.send_rsmu(0x04, 1, 1)
+            self.assertEqual((rsp, out0), (1, 0x1ed80000))
+            m_full.assert_called_once_with(0x04, 1, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

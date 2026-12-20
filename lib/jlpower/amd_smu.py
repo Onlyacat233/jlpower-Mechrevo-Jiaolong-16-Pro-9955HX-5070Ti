@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
+import math
 import os
 import struct
 import time
@@ -17,6 +19,7 @@ from .core import clamp
 
 PCI_CFG_PATH = "/sys/bus/pci/devices/0000:00:00.0/config"
 SMN_LOCK_PATH = "/run/jlpower/smn.lock"
+PMTABLE_PAUSED_PATH = "/sys/kernel/ryzen_pmtable/paused"
 
 RSMU_MSG = 0x03B10524
 RSMU_RSP = 0x03B10570
@@ -78,6 +81,61 @@ def parse_curve_shaper_cfg(cfg: dict[str, Any]) -> list[tuple[int, int, int, int
     return out
 
 
+@contextlib.contextmanager
+def smn_transaction(
+    lock_path: str = SMN_LOCK_PATH,
+    pause_path: str = PMTABLE_PAUSED_PATH,
+):
+    """串行化 SMN/RSMU 访问，并在需要时短暂暂停 ryzen_pmtable 刷表以防与用户态竞争。"""
+    import tempfile
+
+    lk = None
+    locked = False
+    for cand in (
+        lock_path,
+        os.path.join(tempfile.gettempdir(), f"jlpower-smn-{os.geteuid()}.lock"),
+    ):
+        try:
+            parent = os.path.dirname(cand)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            lk = open(cand, "w", encoding="utf-8")
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            locked = True
+            break
+        except OSError:
+            if lk is not None:
+                lk.close()
+                lk = None
+    did_pause = False
+    try:
+        if pause_path and os.path.exists(pause_path):
+            try:
+                with open(pause_path, "r+", encoding="utf-8") as pf:
+                    cur = pf.read().strip()
+                    if cur == "0":
+                        pf.seek(0)
+                        pf.write("1\n")
+                        pf.flush()
+                        did_pause = True
+            except OSError:
+                pass
+        yield
+    finally:
+        if did_pause:
+            try:
+                with open(pause_path, "w", encoding="utf-8") as pf:
+                    pf.write("0\n")
+            except OSError:
+                pass
+        if lk is not None:
+            try:
+                if locked:
+                    fcntl.flock(lk, fcntl.LOCK_UN)
+            finally:
+                lk.close()
+
+
 class SmnMailbox:
     """串行化 PCI SMN RSMU 访问。"""
 
@@ -95,27 +153,27 @@ class SmnMailbox:
         os.pwrite(fd, struct.pack("<I", addr), 0x60)
         os.pwrite(fd, struct.pack("<I", val & 0xFFFFFFFF), 0x64)
 
-    def send_rsmu(self, msg: int, arg0: int = 0) -> tuple[int, int]:
-        os.makedirs(os.path.dirname(self.lock_path), exist_ok=True)
-        with open(self.lock_path, "w", encoding="utf-8") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
-            try:
-                with open(self.pci_cfg_path, "r+b", buffering=0) as f:
-                    fd = f.fileno()
-                    self._smn_write(fd, RSMU_RSP, 0)
-                    for i in range(6):
-                        self._smn_write(fd, RSMU_ARG + i * 4, arg0 if i == 0 else 0)
-                    self._smn_write(fd, RSMU_MSG, msg)
-                    rsp = 0
-                    for _ in range(1000):
-                        rsp = self._smn_read(fd, RSMU_RSP)
-                        if rsp != 0:
-                            break
-                        time.sleep(0.001)
-                    out0 = self._smn_read(fd, RSMU_ARG)
-                    return rsp, out0
-            finally:
-                fcntl.flock(lk, fcntl.LOCK_UN)
+    def send_rsmu_full(self, msg: int, *args: int) -> tuple[int, list[int]]:
+        with smn_transaction(self.lock_path):
+            with open(self.pci_cfg_path, "r+b", buffering=0) as f:
+                fd = f.fileno()
+                self._smn_write(fd, RSMU_RSP, 0)
+                for i in range(6):
+                    val = int(args[i]) & 0xFFFFFFFF if i < len(args) else 0
+                    self._smn_write(fd, RSMU_ARG + i * 4, val)
+                self._smn_write(fd, RSMU_MSG, msg)
+                rsp = 0
+                for _ in range(1000):
+                    rsp = self._smn_read(fd, RSMU_RSP)
+                    if rsp != 0:
+                        break
+                    time.sleep(0.001)
+                out = [self._smn_read(fd, RSMU_ARG + i * 4) for i in range(6)]
+                return rsp, out
+
+    def send_rsmu(self, msg: int, *args: int) -> tuple[int, int]:
+        rsp, out = self.send_rsmu_full(msg, *args)
+        return rsp, out[0]
 
     def get_core_co(self, core_idx: int) -> int | None:
         rsp, raw = self.send_rsmu(MSG_GET_CO_PER_CORE, int(core_idx) << 20)
@@ -155,3 +213,119 @@ class SmnMailbox:
             if not ok:
                 return False, msg
         return True, "已清零 5 个 Curve Shaper 频段"
+
+
+class PmTableBackend:
+    """读取 ryzen_pmtable 内核模块导出的 Fire Range (0x00621202) PM Table 遥测。"""
+
+    SYSFS_DIR = "/sys/kernel/ryzen_pmtable"
+    EXPECTED_VER = 0x00621202
+    EXPECTED_SIZE = 0x0994
+    NUM_CORES = 16
+
+    @staticmethod
+    def _f32(raw: bytes, off: int, digits: int = 3) -> float | None:
+        if off < 0 or off + 4 > len(raw):
+            return None
+        val = struct.unpack_from("<f", raw, off)[0]
+        if not math.isfinite(val):
+            return None
+        return round(val, digits)
+
+    @classmethod
+    def read_meta(cls, sysfs_dir: str = SYSFS_DIR) -> dict[str, Any]:
+        if not os.path.isdir(sysfs_dir):
+            return {"available": False}
+        out: dict[str, Any] = {"available": True, "path": sysfs_dir}
+        for key, fname in (
+            ("smu_version", "smu_version"),
+            ("pm_table_version", "pm_table_version"),
+            ("pm_table_size", "pm_table_size"),
+            ("min_interval_ms", "min_interval_ms"),
+        ):
+            try:
+                with open(os.path.join(sysfs_dir, fname), encoding="utf-8") as fh:
+                    txt = fh.read().strip()
+                out[key] = int(txt, 0) if key in ("pm_table_size", "min_interval_ms") else txt
+            except (OSError, ValueError):
+                out[key] = None
+        return out
+
+    @classmethod
+    def parse_pm_table(cls, raw: bytes, ver: int = EXPECTED_VER) -> dict[str, Any]:
+        if len(raw) < cls.EXPECTED_SIZE or ver != cls.EXPECTED_VER:
+            return {}
+        f = cls._f32
+        cores: list[dict[str, Any]] = []
+        for i in range(cls.NUM_CORES):
+            step = i * 4
+            cores.append({
+                "id": i,
+                "power_w": f(raw, 0x04B4 + step, 3),
+                "volt_v": f(raw, 0x04F4 + step, 3),
+                "temp_c": f(raw, 0x0534 + step, 2),
+                "freq_ghz": f(raw, 0x0574 + step, 3),
+                "c0_pct": f(raw, 0x05F4 + step, 2),
+                "cc6_pct": f(raw, 0x0634 + step, 2),
+                "eff_mhz": f(raw, 0x07B4 + step, 1),
+            })
+        return {
+            "ppt_limit_w": f(raw, 0x0008, 1),
+            "pkg_w": f(raw, 0x000C, 2),
+            "tctl_limit_c": f(raw, 0x0028, 1),
+            "tctl_c": f(raw, 0x002C, 2),
+            "vcore_peak_v": f(raw, 0x0048, 3),
+            "vcore_avg_v": f(raw, 0x004C, 3),
+            "vddcr_vdd_w": f(raw, 0x0050, 2),
+            "vddcr_soc_w": f(raw, 0x0054, 2),
+            "vdd_misc_w": f(raw, 0x0058, 2),
+            "vddio_mem_w": f(raw, 0x005C, 2),
+            "tccd1_c": f(raw, 0x094C, 2),
+            "tccd2_c": f(raw, 0x0950, 2),
+            "cores": cores,
+        }
+
+    @classmethod
+    def read_snapshot(cls, sysfs_dir: str = SYSFS_DIR) -> dict[str, Any] | None:
+        tbl_path = os.path.join(sysfs_dir, "pm_table")
+        if not os.path.exists(tbl_path):
+            return None
+        meta = cls.read_meta(sysfs_dir)
+        ver_raw = meta.get("pm_table_version")
+        if not ver_raw:
+            return {**meta, "supported": False}
+        try:
+            ver = int(ver_raw, 16) if isinstance(ver_raw, str) else int(ver_raw)
+        except ValueError:
+            return {**meta, "supported": False}
+        try:
+            with open(tbl_path, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            return None
+        parsed = cls.parse_pm_table(raw, ver=ver)
+        if not parsed:
+            return {**meta, "supported": False}
+        return {**meta, "supported": True, **parsed}
+
+    @classmethod
+    def read_summary(cls, sysfs_dir: str = SYSFS_DIR) -> dict[str, Any]:
+        snap = cls.read_snapshot(sysfs_dir)
+        if not snap or not snap.get("supported"):
+            return {"available": False}
+        return {
+            "available": True,
+            "smu_version": snap.get("smu_version"),
+            "pm_table_version": snap.get("pm_table_version"),
+            "ppt_limit_w": snap.get("ppt_limit_w"),
+            "pkg_w": snap.get("pkg_w"),
+            "vddcr_vdd_w": snap.get("vddcr_vdd_w"),
+            "vddcr_soc_w": snap.get("vddcr_soc_w"),
+            "vdd_misc_w": snap.get("vdd_misc_w"),
+            "vddio_mem_w": snap.get("vddio_mem_w"),
+            "vcore_peak_v": snap.get("vcore_peak_v"),
+            "vcore_avg_v": snap.get("vcore_avg_v"),
+            "tctl_c": snap.get("tctl_c"),
+            "tccd1_c": snap.get("tccd1_c"),
+            "tccd2_c": snap.get("tccd2_c"),
+        }

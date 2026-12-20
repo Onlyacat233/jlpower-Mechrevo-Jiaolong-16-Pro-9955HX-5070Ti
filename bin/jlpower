@@ -119,6 +119,14 @@ def print_status(st: dict, as_json: bool) -> None:
         rgb = kbd.get("rgb") or []
         rgb_s = f"  RGB({','.join(str(c) for c in rgb)})" if len(rgb) == 3 else ""
         print(f"键盘灯   亮度 {kbd.get('brightness')}/{kbd.get('max_brightness')}{rgb_s}")
+    pmt = st.get("pmtable") or {}
+    if pmt.get("available"):
+        print(
+            f"SMU      PPT={pmt.get('pkg_w')}/{pmt.get('ppt_limit_w')}W  "
+            f"VDD={pmt.get('vddcr_vdd_w')}W  SoC={pmt.get('vddcr_soc_w')}W  "
+            f"Misc={pmt.get('vdd_misc_w')}W  MEM={pmt.get('vddio_mem_w')}W  "
+            f"Vcore={pmt.get('vcore_avg_v')}V(峰值{pmt.get('vcore_peak_v')}V)"
+        )
     blim = st.get("battery_limit") or {}
     if blim.get("available") and blim.get("limit_pct"):
         print(f"电池限充 {blim['limit_pct']}%  (gate=0x{blim['gate_status']:02X})" if blim.get("gate_status") is not None else f"电池限充 {blim['limit_pct']}%")
@@ -431,6 +439,14 @@ def cmd_selftest(cli) -> int:
     add(os.path.exists("/usr/share/zsh/site-functions/_jlpower"), "zsh 补全", "")
     add(True if os.path.exists("/etc/cmdline.d/powersave.conf") else None, "内核参数",
         "cmdline.d 已配置" if os.path.isdir("/etc/cmdline.d") else "无")
+    pmt_ver = None
+    try:
+        with open("/sys/kernel/ryzen_pmtable/pm_table_version", encoding="utf-8") as fh:
+            pmt_ver = fh.read().strip()
+    except OSError:
+        pmt_ver = None
+    add(True if pmt_ver else None, "ryzen_pmtable",
+        f"{pmt_ver}（只读 hwmon/sysfs）" if pmt_ver else "未加载（可选）")
 
     print("jlpower 自检\n")
     bad = 0
@@ -509,16 +525,17 @@ def main(argv: list[str] | None = None) -> int:
 
     p_smu = sub.add_parser(
         "smu",
-        help="AMD SMU: co | shaper <min|low|med|high|max|clear> [lo] [med] [hi]",
+        help="AMD SMU: co | pmt | cores | shaper <min|low|med|high|max|clear> [lo] [med] [hi]",
         description=(
             "AMD SMU 调优与只读查询：\n"
             "  jlpower smu co                                  读取当前各核心 CO 偏移\n"
+            "  jlpower smu pmt | cores                         读取 ryzen_pmtable 实时遥测与 16 核明细\n"
             "  jlpower smu shaper <tier> <low> [med] [high]    设置 Curve Shaper（tier: min/low/med/high/max）\n"
             "  jlpower smu shaper clear                        清空 Curve Shaper 偏移"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p_smu.add_argument("args", nargs="*", default=["co"], help="co | shaper <tier> <low> [med] [high] | shaper clear")
+    p_smu.add_argument("args", nargs="*", default=["co"], help="co | pmt | cores | shaper <tier> <low> [med] [high] | shaper clear")
 
     for s in SHORTCUTS:
         sub.add_parser(s, help=f"切到 {s} 档")
@@ -635,6 +652,45 @@ def dispatch(cli: Client, args) -> int:
         if vals[0] == "co":
             print(json.dumps(cli.smu_co(), ensure_ascii=False))
             return 0
+        if vals[0] in ("pmt", "pmtable", "cores"):
+            from jlpower.amd_smu import PmTableBackend
+            snap = PmTableBackend.read_snapshot()
+            if not snap:
+                print("未检测到 /sys/kernel/ryzen_pmtable/pm_table（请先加载 ryzen_pmtable 内核模块）", file=sys.stderr)
+                return 1
+            if getattr(args, "json", False) or not snap.get("supported"):
+                print(json.dumps(snap, ensure_ascii=False, indent=2))
+                return 0
+            def _fmt_opt(val, fmt: str) -> str:
+                return f"{val:{fmt}}" if val is not None else "—"
+
+            print(
+                f"SMU {snap.get('smu_version') or '—'}  表 {snap.get('pm_table_version') or '—'} ({snap.get('pm_table_size') or '—'}B)  "
+                f"PPT {snap.get('pkg_w') or '—'}/{snap.get('ppt_limit_w') or '—'}W  "
+                f"VDD {snap.get('vddcr_vdd_w') or '—'}W  SoC {snap.get('vddcr_soc_w') or '—'}W  "
+                f"Misc {snap.get('vdd_misc_w') or '—'}W  MEM {snap.get('vddio_mem_w') or '—'}W"
+            )
+            print(
+                f"Vcore avg={snap.get('vcore_avg_v') or '—'}V peak={snap.get('vcore_peak_v') or '—'}V  "
+                f"Tctl={snap.get('tctl_c') or '—'}/{snap.get('tctl_limit_c') or '—'}℃  "
+                f"CCD1={snap.get('tccd1_c') or '—'}℃  CCD2={snap.get('tccd2_c') or '—'}℃"
+            )
+            print(
+                f"{'Core':<5}{'功耗(W)':>9}{'电压(V)':>9}{'温度(℃)':>9}"
+                f"{'频率(GHz)':>11}{'有效(MHz)':>11}{'C0(%)':>8}{'CC6(%)':>8}"
+            )
+            for c in snap.get("cores", []):
+                print(
+                    f"C{c['id']:<4}"
+                    f"{_fmt_opt(c.get('power_w'), '.2f'):>9}"
+                    f"{_fmt_opt(c.get('volt_v'), '.3f'):>9}"
+                    f"{_fmt_opt(c.get('temp_c'), '.1f'):>9}"
+                    f"{_fmt_opt(c.get('freq_ghz'), '.2f'):>11}"
+                    f"{_fmt_opt(c.get('eff_mhz'), '.0f'):>11}"
+                    f"{_fmt_opt(c.get('c0_pct'), '.1f'):>8}"
+                    f"{_fmt_opt(c.get('cc6_pct'), '.1f'):>8}"
+                )
+            return 0
         if vals[0] == "shaper":
             if len(vals) >= 2 and vals[1] == "clear":
                 res = cli.set_curve_shaper("clear")
@@ -648,7 +704,7 @@ def dispatch(cli: Client, args) -> int:
                 res = cli.set_curve_shaper(json.dumps({tier: [lo, md, hi]}))
                 print(json.dumps(res, ensure_ascii=False))
                 return 0 if res.get("ok") else 1
-        print("用法: jlpower smu co | jlpower smu shaper <tier> <low> [med] [high] | clear", file=sys.stderr)
+        print("用法: jlpower smu co | pmt | cores | shaper <tier> <low> [med] [high] | shaper clear", file=sys.stderr)
         return 2
 
     name = args.name if args.cmd == "profile" else args.cmd
