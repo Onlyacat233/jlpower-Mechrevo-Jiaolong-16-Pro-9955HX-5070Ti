@@ -59,7 +59,7 @@ class Engine:
                     beast_val = int(self.cfg.get("ec.perf_beast", 0x30))
                     if cur_ec.get("value") not in (beast_val, 0x10):
                         st.detail = (f"{st.detail}；当前为 {cur_ec.get('label')}，"
-                                     "建议按物理性能键切到狂暴 (0x30) 解锁 133–140W TGP")
+                                     "建议按物理性能键切到狂暴 (0x30) 解锁满额 TGP")
                 return st
             do(f"EC.perf={prof['ec_perf']}", _do_ec_perf)
         if "ec_quiet" in prof:

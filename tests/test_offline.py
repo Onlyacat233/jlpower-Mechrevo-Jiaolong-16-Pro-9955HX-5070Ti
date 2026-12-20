@@ -1009,7 +1009,7 @@ class TestLinuxFixIntegration(unittest.TestCase):
                      patch.object(eng.detect, "mux_actual", return_value="hybrid"):
                     with patch.object(eng.detect, "ac_online", return_value=True):
                         eng.apply("ai")
-                    m_lock.assert_called_once_with(3050, None, None)
+                    m_lock.assert_called_once_with(3150, None, None)
 
                     m_lock.reset_mock()
                     with patch.object(eng.detect, "ac_online", return_value=False):
@@ -1281,6 +1281,10 @@ class TestTopPower(unittest.TestCase):
                 if line.startswith(("╭", "│", "╰")):
                     self.assertEqual(mod._dw(line), cols, f"broken border at {cols}x{rows}: {line!r}")
 
+        # Verify _gpu_power_pct uses dynamic limit_w (e.g. 200 W VBIOS) instead of hardcoded 140 W
+        self.assertAlmostEqual(mod._gpu_power_pct({"power": 195.0, "limit_w": 200.0}), 97.5)
+        self.assertAlmostEqual(mod._gpu_power_pct({"power": 140.0}), 100.0)
+
         help_scr = mod._PreviewScreen(28, 46, color=False)
         mod.draw_help(help_scr)
         help_txt = help_scr.render()
@@ -1349,7 +1353,7 @@ class TestTopPower(unittest.TestCase):
                                   return_value=Step("GPU.VF", True, "ok")) as m_vf:
                     self.assertTrue(d._poll_gpu_guard())
                     m_set.assert_called_once_with(0, 1500)
-                    m_lock.assert_called_once_with(3050, None, None)
+                    m_lock.assert_called_once_with(3150, None, None)
                     m_vf.assert_called_once()
 
                 # Legacy NVML-only profile without dgpu_vf still recovers core+mem offset
@@ -1491,7 +1495,19 @@ class TestTopPower(unittest.TestCase):
                     res = eng.apply("ai")
                     self.assertTrue(res["ok"])
                     self.assertTrue(eng.state.vf_modified)
-                    self.assertEqual(call_order, [("offset", 0, 1500), ("lock", 3050), ("vf", False)])
+                    self.assertEqual(call_order, [("offset", 0, 1500), ("lock", 3150), ("vf", False)])
+
+                    # Verify 200W VBIOS profile parameters stay aligned across game / ai / unlimited
+                    g_prof = eng.cfg.profile("game")
+                    self.assertEqual(g_prof["ctgp_offset"], 60)
+                    self.assertEqual(g_prof["dgpu_core_offset"], 300)
+                    self.assertEqual(g_prof["dgpu_core_max"], 3200)
+                    a_prof = eng.cfg.profile("ai")
+                    self.assertEqual(a_prof["ctgp_offset"], 60)
+                    self.assertEqual(a_prof["dgpu_core_max"], 3150)
+                    u_prof = eng.cfg.profile("unlimited")
+                    self.assertEqual(u_prof["ctgp_offset"], 60)
+                    self.assertEqual(u_prof["dgpu_core_offset"], 350)
 
                     call_order.clear()
                     res2 = eng.apply("office")

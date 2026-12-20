@@ -19,24 +19,24 @@
 
 [profiles.game]
 label = "游戏 / 重载"
-desc  = "独显直连 + 狂暴 + 满 TGP。插电打 3A / 竞技网游。"
+desc  = "独显直连 + 狂暴 + 200W 满 TGP（cTGP+60, +300/+1500, ≤3200MHz）。插电打 3A / 竞技网游。"
 ec_perf       = "beast"
 ec_quiet      = 0
 cpu_epp       = "performance"
 cpu_epp_floor = true
 cpu_boost     = 1
 cpu_max_mhz   = 4500
-# CPU 1T/4T V/F 甜点在 4500MHz(148.9 ops/W)，5.0-5.4GHz 功耗陡增(+17W)却仅增 9% 算力；
-# 实测 4T+FurMark MSAA8 联合满载下，42/52/48W + 4500MHz 将 CPU 压在 47.9W/79.8℃(vs 62.1W/88.5℃)，为 GPU 腾出 +14.8W 功耗余量(155.5W/2470MHz)
-cpu_ppt       = { stapm = 42, fast = 52, slow = 48, tctl = 85 }
+# CPU 1T/4T V/F 甜点在 4500MHz(148.9 ops/W)，5.0-5.4GHz 功耗陡增却仅增微弱算力；
+# 配合 200W 新 VBIOS + 240 水冷压风散热与 280W 适配器：52/65/58W(88℃) + 200W GPU ≈ 252-258W，留出 ~22W 平台余量
+cpu_ppt       = { stapm = 52, fast = 65, slow = 58, tctl = 88 }
 dgpu_powerd   = true
-ctgp_offset   = 0
-dgpu_core_offset = 0
-dgpu_core_max    = 3150
+ctgp_offset   = 60
+dgpu_core_offset = 300
+dgpu_core_max    = 3200
 dgpu_mem_offset  = 1500
-# 2026-12-13 实测：nvidia-open 620.85.02 + 7.3.8 下，对 game 档下发 dgpu_vf (NVAPI 127点 V/F 曲线) 会直接触发 GSP SW Thermal Slowdown + P8/25W 死锁，故暂时禁用
-# dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 300, cap_mhz = 3150 }
-# 实测 +1500MHz(14751) 为 GDDR7 甜点(+1750/+2000 因 ECC 重传反降)；主线 7.3.7 实测 +350 在 FurMark VK 重渲染会触发 2332<->2625MHz 震荡掉功(154W/198FPS)，+300 稳跑 2332MHz/165.5W 达 226 FPS(+13%) 与 20612 GFLOPS(+15%)；不设 dgpu_mem_min 避免 -lmc 限功回归
+# 2026-12-13 实测：nvidia-open 620.85.02 + 7.3.8 下对 game 档下发 dgpu_vf 会触发 P8/25W 死锁，故 game 保留跨驱动版本的 NVML +300/+1500 稳态甜点；
+# 当前 620.73.04 + 7.3.6 下 200W VBIOS 实测 +300/+1500 可稳跑 2985MHz / ~195W (峰值 206W, 78℃)；+1500MHz(14751) 为 GDDR7 甜点
+# dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 300, cap_mhz = 3200 }
 mux           = "direct"
 cpu_co        = -15   # 稳定收敛值 -15（2026-12-13：CO -20 叠加 Curve Shaper -5/-10 触发 Core 13 python3 segfault 及 BTRFS zstd 解压报错）
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
@@ -49,21 +49,21 @@ ksm           = true
 
 [profiles.ai]
 label = "AI / 渲染"
-desc  = "dGPU V/F 曲线降压超频（+350/+1500, 上限 3050MHz），CPU 降功耗让出热/电预算。"
+desc  = "200W 满血 TGP + dGPU V/F 曲线降压超频（+330→+375/+1500, 上限 3150MHz），CPU 降功耗让出热/电预算。"
 ec_perf       = "beast"
 ec_quiet      = 0
 cpu_epp       = "balance_performance"
 cpu_epp_floor = true
 cpu_boost     = 1
 cpu_max_mhz   = 0
-cpu_ppt       = { stapm = 45, fast = 55, slow = 50, tctl = 90 }
+cpu_ppt       = { stapm = 50, fast = 60, slow = 55, tctl = 88 }
 dgpu_powerd   = true
-ctgp_offset   = 10
+ctgp_offset   = 60
 dgpu_core_offset = 350
-dgpu_core_max    = 3050
+dgpu_core_max    = 3150
 dgpu_mem_offset  = 1500
-# 分段逐频点阶梯：中压 +330 -> 高压计算区 +360/+375MHz（CUDA SGEMM 实测 20830 GFLOPS，179W MSAA8 0报错），3050MHz 尾部拉平
-dgpu_vf          = { protect_below_mv = 650, knots = [[650, 0], [750, 330], [880, 360], [950, 375], [1050, 375]], cap_mhz = 3050 }
+# 分段逐频点阶梯：中压 +330 -> 高压计算区 +360/+375MHz（200W VBIOS 下 1025mV 可达 ~3060-3150MHz，3150MHz 尾部拉平）
+dgpu_vf          = { protect_below_mv = 650, knots = [[650, 0], [750, 330], [880, 360], [950, 375], [1050, 375]], cap_mhz = 3150 }
 dgpu_lock_in_hybrid = true
 mux           = "direct"
 cpu_co        = -15   # 稳定收敛值 -15（2026-12-13：CO -20 叠加 Curve Shaper -5/-10 触发 Core 13 python3 segfault 及 BTRFS zstd 解压报错）
@@ -214,7 +214,7 @@ ksm           = true
 
 [profiles.unlimited]
 label = "极限解锁"
-desc  = "无任何功耗/频率限制，用于水冷+压风解热能力极限测试（注意宿舍 700W 限电）。"
+desc  = "无任何功耗/频率限制（200W VBIOS + +350/+1500MHz + CPU 160/180/170W），用于水冷+压风解热能力极限测试（注意宿舍 700W 限电）。"
 ec_perf       = "beast"
 ec_quiet      = 0
 cpu_epp       = "performance"
@@ -224,7 +224,7 @@ cpu_max_mhz   = 0
 cpu_ppt       = { stapm = 160, fast = 180, slow = 170, tctl = 95 }
 dgpu_powerd   = true
 ctgp_offset   = 60
-dgpu_core_offset = 300
+dgpu_core_offset = 350
 dgpu_core_max    = 0
 dgpu_mem_offset  = 1500
 cpu_co        = -15

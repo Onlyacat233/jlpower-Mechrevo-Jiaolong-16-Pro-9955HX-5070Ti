@@ -30,6 +30,13 @@ class TestCoolerBridge(unittest.TestCase):
         with patch.object(bridge, "read_text", return_value="D0"), \
              patch.object(bridge.subprocess, "check_output", return_value="76, 98, 140.5\n"):
             self.assertEqual(bridge.read_gpu_temp_safe("game", 4200), 76.0)
+            self.assertEqual(bridge.read_gpu_temp_safe("unlimited", 0), 76.0)
+
+    def test_unlimited_water_and_blower_curves(self):
+        pump, fan = bridge.compute_water_targets("unlimited", 82.0, 78.0, 36.0, None, None)
+        self.assertEqual(pump, 100)
+        self.assertGreaterEqual(fan, 90)
+        self.assertGreaterEqual(bridge.compute_target_pwm("unlimited", 78.0, 75.0, 0, 0, None), 100)
 
     def test_profile_curves_and_ramp_limits(self):
         p_silent = bridge.compute_target_pwm("silent", 75.0, None, 2000, None, None)
