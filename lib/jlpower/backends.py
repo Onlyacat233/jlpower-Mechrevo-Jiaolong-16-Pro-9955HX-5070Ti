@@ -976,8 +976,10 @@ class CpuBackend:
                 args.append(f"{flag}={val}" if key == "tctl" else f"{flag}={val * 1000}")
         if len(args) == 1:
             return Step("CPU.ppt", True, "空配置", skipped=True)
+        from .amd_smu import smn_transaction
         try:
-            r = subprocess.run(args, capture_output=True, text=True, timeout=20)
+            with smn_transaction():
+                r = subprocess.run(args, capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return Step("CPU.ppt", False, str(exc))
         out = (r.stdout + r.stderr).strip()
@@ -1006,8 +1008,10 @@ class CpuBackend:
             args.append(f"--set-coall={int(offset)}")
         if len(args) == 1:
             return Step("CPU.co", True, "空配置", skipped=True)
+        from .amd_smu import smn_transaction
         try:
-            r = subprocess.run(args, capture_output=True, text=True, timeout=25)
+            with smn_transaction():
+                r = subprocess.run(args, capture_output=True, text=True, timeout=25)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return Step(f"CPU.co={offset}", False, str(exc))
         out = (r.stdout + r.stderr).strip()
@@ -1042,8 +1046,10 @@ class CpuBackend:
     def ryzenadj_info(self) -> dict[str, Any]:
         if not shutil.which(self.ryzenadj):
             return {"installed": False}
+        from .amd_smu import smn_transaction
         try:
-            r = subprocess.run([self.ryzenadj, "-i"], capture_output=True, text=True, timeout=20)
+            with smn_transaction():
+                r = subprocess.run([self.ryzenadj, "-i"], capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"installed": True, "error": str(exc)}
         out = r.stdout + r.stderr

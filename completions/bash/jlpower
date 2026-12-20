@@ -14,7 +14,7 @@ _jlpower() {
         kbd) COMPREPLY=($(compgen -W "status off 0 1 2 3 4 rgb" -- "$cur")) ;;
         battery-limit) COMPREPLY=($(compgen -W "status off 0 60 80 90 100" -- "$cur")) ;;
         switch) COMPREPLY=($(compgen -W "status fn_lock camera_cutoff ac_recovery on off" -- "$cur")) ;;
-        smu) COMPREPLY=($(compgen -W "co shaper min low med high max clear" -- "$cur")) ;;
+        smu) COMPREPLY=($(compgen -W "co pmt cores shaper min low med high max clear" -- "$cur")) ;;
         history) COMPREPLY=($(compgen -W "--hours --tail --json" -- "$cur")) ;;
         profile) COMPREPLY=($(compgen -W "game ai office battery silent present dorm dorm_game unlimited" -- "$cur")) ;;
         mux) COMPREPLY=($(compgen -W "status snapshot diff direct hybrid restore --yes" -- "$cur")) ;;

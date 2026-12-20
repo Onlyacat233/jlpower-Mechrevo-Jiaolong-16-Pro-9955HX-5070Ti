@@ -67,6 +67,7 @@ MUX_LABELS = {
 
 SELF_CHECK_KEYS: tuple[tuple[str, str], ...] = (
     ("zenergy", "zenergy 核心能耗"),
+    ("ryzen_pmtable", "Fire Range PM Table"),
     ("uniwill_laptop", "物理键守护（0x0741）"),
     ("tcp_bbr", "TCP 拥塞控制 bbr"),
     ("nvme_kyber", "NVMe 调度器 kyber"),

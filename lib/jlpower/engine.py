@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .amd_smu import PmTableBackend
 from .backends import CpuBackend, Detect, ECBackend, GpuBackend, KbdBackend, MuxBackend
 from .core import Config, State, Step, log, read_text, write_text
 
@@ -636,6 +637,7 @@ class Engine:
                    "mode": self.ec.current_mode() if self.ec.available else None,
                    "perf_owner": self.ec.perf_owner},
             "kbd": KbdBackend.status(),
+            "pmtable": PmTableBackend.read_summary(),
             "battery_limit": self.ec.battery_limit_status(),
             "aux_switches": self.ec.aux_switches_status(),
             "ctgp_path": self.gpu.ctgp_path(),

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import re
 import time
@@ -79,7 +80,7 @@ def _read_float(path: Path) -> float | None:
         value = float(text)
     except ValueError:
         return None
-    return value if value == value else None
+    return value if math.isfinite(value) else None
 
 
 def _read_int(path: Path) -> int | None:
@@ -100,13 +101,13 @@ def _finite_number(value: Any) -> float | None:
         return None
     if isinstance(value, (int, float)):
         number = float(value)
-        return number if number == number else None
+        return number if math.isfinite(number) else None
     if isinstance(value, str):
         try:
             number = float(value.strip())
         except ValueError:
             return None
-        return number if number == number else None
+        return number if math.isfinite(number) else None
     return None
 
 
@@ -326,6 +327,7 @@ class TelemetryCollector:
         self._nvme_refresh_s = float(nvme_refresh_s)
 
         self._hwmon_map: dict[str, Path] | None = None
+        self._hwmon_scan_t = -1e18
         self._zenergy_paths: list[Path] | None = None
         self._k10temp_cache: dict[str, Path] | None = None
         self._rapl_range: int | None = None
@@ -346,8 +348,8 @@ class TelemetryCollector:
             pass
 
     # ---------------------------------------------------------- 硬件发现 ----
-    def _scan_hwmon(self) -> dict[str, Path]:
-        if self._hwmon_map is not None:
+    def _scan_hwmon(self, *, force: bool = False) -> dict[str, Path]:
+        if self._hwmon_map is not None and not force:
             return self._hwmon_map
         mapping: dict[str, Path] = {}
         try:
@@ -359,16 +361,26 @@ class TelemetryCollector:
             if name and name not in mapping:
                 mapping[name] = entry
         self._hwmon_map = mapping
+        self._hwmon_scan_t = time.monotonic()
         return mapping
 
     def _hwmon_dir(self, name: str) -> Path | None:
         mapping = self._scan_hwmon()
-        if name in mapping:
-            return mapping[name]
+        path = mapping.get(name)
+        if path is not None:
+            if path.exists():
+                return path
+            mapping = self._scan_hwmon(force=True)
+            path = mapping.get(name)
+            if path is not None:
+                return path
         if name == "uniwill":
-            for key, path in mapping.items():
-                if "uniwill" in key:
-                    return path
+            for key, p in mapping.items():
+                if "uniwill" in key and p.exists():
+                    return p
+        if name == "ryzen_pmtable" and (time.monotonic() - self._hwmon_scan_t) >= 15.0:
+            mapping = self._scan_hwmon(force=True)
+            return mapping.get(name)
         return None
 
     def _zenergy_channels(self) -> list[Path]:
@@ -565,6 +577,27 @@ class TelemetryCollector:
                 result[key] = round(raw / 1000.0, 1)
         return result
 
+    # -------------------------------------------------------- PM Table --
+    def _collect_pmtable(self) -> dict[str, float | None]:
+        hw = self._hwmon_dir("ryzen_pmtable")
+        if hw is None:
+            return {}
+        out: dict[str, float | None] = {}
+        for key, fname, div in (
+            ("pkg_w", "power1_input", 1_000_000.0),
+            ("vddcr_vdd_w", "power2_input", 1_000_000.0),
+            ("vddcr_soc_w", "power3_input", 1_000_000.0),
+            ("vdd_misc_w", "power4_input", 1_000_000.0),
+            ("vddio_mem_w", "power5_input", 1_000_000.0),
+            ("vcore_peak_v", "in0_input", 1000.0),
+            ("vcore_avg_v", "in1_input", 1000.0),
+        ):
+            raw = _read_float(hw / fname)
+            if raw is not None:
+                digits = 3 if key.endswith("_v") else 2
+                out[key] = round(raw / div, digits)
+        return out
+
     # ---------------------------------------------------------- 核显 ----
     def _collect_igpu(self) -> dict[str, float | None]:
         result: dict[str, float | None] = {"power_w": None, "temp_c": None}
@@ -758,6 +791,10 @@ class TelemetryCollector:
             wall_w = self._compute_wall_w(cpu, dgpu, igpu)
         except Exception:  # noqa: BLE001
             wall_w = None
+        try:
+            pmtable = self._collect_pmtable()
+        except Exception:  # noqa: BLE001
+            pmtable = {}
 
         return {
             "ts": wall,
@@ -769,6 +806,7 @@ class TelemetryCollector:
             "fans": fans,
             "ec_mode": ec_mode,
             "wall_w": wall_w,
+            "pmtable": pmtable,
         }
 
 

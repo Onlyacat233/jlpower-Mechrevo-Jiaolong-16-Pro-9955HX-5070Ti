@@ -305,8 +305,8 @@ class TestGuiOffline(unittest.TestCase):
         system = window.system_page
         self.assertEqual(system.battery_combo.count(), 52)
         self.assertEqual(len(system.aux_boxes), 3)
-        self.assertEqual(len(system._selfcheck_badges), 4)
-        self.assertEqual(len(system._selfcheck_details), 4)
+        self.assertEqual(len(system._selfcheck_badges), 5)
+        self.assertEqual(len(system._selfcheck_details), 5)
         self.assertGreaterEqual(system.procs_list.count(), 1)
         self.assertEqual(
             [system.procs_list.item(i).text() for i in range(system.procs_list.count())][0],
@@ -475,7 +475,7 @@ class TestGuiOffline(unittest.TestCase):
         self.assertTrue(system.aux_boxes["fn_lock"].isEnabled())
         self.assertEqual(system._mux_current, "direct")
         self.assertIn("独显直连", system.mux_badge.text())
-        for key in ("zenergy", "uniwill_laptop", "tcp_bbr", "nvme_kyber"):
+        for key in ("zenergy", "ryzen_pmtable", "uniwill_laptop", "tcp_bbr", "nvme_kyber"):
             self.assertIn(
                 system._selfcheck_badges[key].text(),
                 ("通过", "注意", "异常", "信息"),
