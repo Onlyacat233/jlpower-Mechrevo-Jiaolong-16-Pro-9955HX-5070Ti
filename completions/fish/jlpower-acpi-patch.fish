@@ -1,0 +1,16 @@
+# jlpower-acpi-patch —— Arch UKI acpi_override SSDT 补丁工具（jlpower 自动生成）
+complete -c jlpower-acpi-patch -f
+complete -c jlpower-acpi-patch -n "__fish_use_subcommand" -a status -d "查看当前 acpi_override 与内核加载状态"
+complete -c jlpower-acpi-patch -n "__fish_use_subcommand" -a build -d "反编译、打补丁、输出 diff 并编译校验"
+complete -c jlpower-acpi-patch -n "__fish_use_subcommand" -a install -d "构建并安装 .aml 到 acpi_override 并重建 UKI"
+complete -c jlpower-acpi-patch -n "__fish_use_subcommand" -a rollback -d "移除补丁与 hook 并重建 UKI"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from build" -a "audio"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from build" -a "d3cold"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from build" -a "all"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from build" -l only -d "只构建指定补丁"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from build" -l out -d "输出目录"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from install" -a "audio"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from install" -a "d3cold"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from install" -a "all"
+complete -c jlpower-acpi-patch -n "__fish_seen_subcommand_from install" -l only -d "只安装指定补丁"
+complete -c jlpower-acpi-patch -s h -l help -d "显示帮助"

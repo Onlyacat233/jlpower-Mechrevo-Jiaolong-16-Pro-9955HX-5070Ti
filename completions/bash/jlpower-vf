@@ -1,0 +1,18 @@
+# jlpower-vf —— NVIDIA V/F 曲线工具（jlpower 自动生成）
+_jlpower_vf() {
+    local cur prev words cword
+    _init_completion || return
+    local subs="dump preview apply reset"
+    local opts="--etc --help"
+    if [[ $cword -le 1 ]]; then
+        COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
+        return
+    fi
+    case "${words[1]}" in
+        dump) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+        preview) COMPREPLY=($(compgen -W "game ai office battery silent present dorm dorm_game unlimited" -- "$cur")) ;;
+        apply) COMPREPLY=($(compgen -W "game ai office battery silent present dorm dorm_game unlimited" -- "$cur")) ;;
+        *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
+    esac
+}
+complete -F _jlpower_vf jlpower-vf

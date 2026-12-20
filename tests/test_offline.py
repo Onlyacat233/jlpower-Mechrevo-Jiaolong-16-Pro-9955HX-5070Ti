@@ -1729,6 +1729,38 @@ class TestOpenRevoFeatures(unittest.TestCase):
         self.assertGreaterEqual(interpolate_pwm(68, pts), 40)
         self.assertEqual(interpolate_pwm(90, pts), 200)
 
+    def test_completions_and_cli_help_sync(self) -> None:
+        import importlib.util
+        import subprocess
+
+        gen_path = ROOT / "completions" / "generate.py"
+        spec = importlib.util.spec_from_file_location("jl_comp_gen", gen_path)
+        self.assertIsNotNone(spec)
+        comp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(comp)
+
+        for tok in ("kbd", "battery-limit", "switch", "smu", "dorm", "dorm_game", "unlimited"):
+            self.assertIn(tok, comp.SPEC["jlpower"]["subs"])
+        self.assertIn("water", comp.SPEC["jlpower"]["subs"]["fan"]["args"])
+        for cmd in ("jlpower-vf", "jlpower-acpi-patch", "jlpower-gui"):
+            self.assertIn(cmd, comp.SPEC)
+
+        for name, cmd_spec in comp.SPEC.items():
+            self.assertEqual((ROOT / "completions" / "fish" / f"{name}.fish").read_text(encoding="utf-8"),
+                             comp.gen_fish(name, cmd_spec))
+            self.assertEqual((ROOT / "completions" / "bash" / name).read_text(encoding="utf-8"),
+                             comp.gen_bash(name, cmd_spec))
+            self.assertEqual((ROOT / "completions" / "zsh" / f"_{name}").read_text(encoding="utf-8"),
+                             comp.gen_zsh(name, cmd_spec))
+
+        fan_help = subprocess.check_output(
+            [sys.executable, str(ROOT / "bin" / "jlpower"), "fan", "--help"],
+            text=True,
+        )
+        self.assertIn("water", fan_help)
+        self.assertIn("0..100%", fan_help)
+        self.assertNotIn("0..100%%", fan_help)
+
 
 if __name__ == "__main__":
     unittest.main()

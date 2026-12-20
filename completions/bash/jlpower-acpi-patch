@@ -1,0 +1,17 @@
+# jlpower-acpi-patch —— Arch UKI acpi_override SSDT 补丁工具（jlpower 自动生成）
+_jlpower_acpi_patch() {
+    local cur prev words cword
+    _init_completion || return
+    local subs="status build install rollback"
+    local opts="--help"
+    if [[ $cword -le 1 ]]; then
+        COMPREPLY=($(compgen -W "$subs $opts" -- "$cur"))
+        return
+    fi
+    case "${words[1]}" in
+        build) COMPREPLY=($(compgen -W "audio d3cold all --only --out" -- "$cur")) ;;
+        install) COMPREPLY=($(compgen -W "audio d3cold all --only" -- "$cur")) ;;
+        *) COMPREPLY=($(compgen -W "$opts" -- "$cur")) ;;
+    esac
+}
+complete -F _jlpower_acpi_patch jlpower-acpi-patch

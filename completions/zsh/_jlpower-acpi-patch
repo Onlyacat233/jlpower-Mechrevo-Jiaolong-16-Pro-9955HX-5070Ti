@@ -1,0 +1,31 @@
+#compdef jlpower-acpi-patch
+# jlpower-acpi-patch —— Arch UKI acpi_override SSDT 补丁工具（jlpower 自动生成）
+
+_jlpower_acpi_patch() {
+    local context state state_descr line
+    typeset -A opt_args
+    _arguments -s -A '-*' \
+    '(-h --help)'{-h,--help}'[显示帮助]' \
+        '1: :->cmd' \
+        '*:: :->args'
+    case $state in
+    cmd)
+        local -a subcmds
+        subcmds=(
+            'status:查看当前 acpi_override 与内核加载状态'
+            'build:反编译、打补丁、输出 diff 并编译校验'
+            'install:构建并安装 .aml 到 acpi_override 并重建 UKI'
+            'rollback:移除补丁与 hook 并重建 UKI'
+        )
+        _describe -t commands "jlpower-acpi-patch" subcmds
+        ;;
+    args)
+        case $words[1] in
+        build) compadd -- audio d3cold all --only --out ;;
+        install) compadd -- audio d3cold all --only ;;
+        esac
+        ;;
+    esac
+}
+
+_jlpower_acpi_patch "$@"
