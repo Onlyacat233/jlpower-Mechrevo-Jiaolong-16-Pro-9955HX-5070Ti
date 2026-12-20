@@ -1138,10 +1138,16 @@ def _sec_cpu(scr, y, x, w, s, hist) -> int:
     return 4
 
 
+def _gpu_power_pct(dg: dict) -> float:
+    """按实时上限（回退最大上限或 140 W）计算独显功耗占比，避免写死 140 W 溢出。"""
+    cap = dg.get("limit_w") or dg.get("max_limit_w") or 140
+    return (dg.get("power") or 0) / cap * 100
+
+
 def _sec_gpu(scr, y, x, w, s, hist) -> int:
     dg = s["dgpu"]
     _box(scr, y, x, 4, w, "独显")
-    pct = (dg.get("power") or 0) / 140 * 100
+    pct = _gpu_power_pct(dg)
     _row(scr, y + 1, x, w,
          (2, f"{f(dg.get('power'),1,' W'):>8}", C_VALUE),
          (12, _bar(pct, 12), _pct_color(pct, 40, 70)),
@@ -1301,7 +1307,7 @@ def _sec_cpu_portrait(scr, y: int, x: int, w: int, s: dict, hist: dict, expanded
 
 def _sec_gpu_portrait(scr, y: int, x: int, w: int, s: dict, hist: dict, expanded: bool) -> int:
     dg = s["dgpu"]
-    pct = (dg.get("power") or 0) / 140 * 100
+    pct = _gpu_power_pct(dg)
     bar_w = max(6, min(14, w - 30))
     rows = 5 if expanded else 4
     _box(scr, y, x, rows, w, "独显")

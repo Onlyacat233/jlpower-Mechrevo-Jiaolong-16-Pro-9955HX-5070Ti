@@ -63,14 +63,19 @@ TEMP_UNAVAILABLE = -32768
 _SET_OUTPUT_STRUCT = struct.Struct("<BB4B")
 _TELEMETRY_STRUCT = struct.Struct("<BBBB4B4Hh")
 
+_HEAVY_PROFILES = ("game", "ai", "unlimited")
+
 # (temp_c, pwm_pct) piecewise linear curves by jlpower profile (blower solo)
 PROFILE_CURVES: dict[str, list[tuple[float, int]]] = {
     "silent": [(45.0, 15), (65.0, 22), (80.0, 32), (90.0, 45)],
     "battery": [(45.0, 0), (65.0, 20), (80.0, 30), (90.0, 40)],
     "present": [(45.0, 18), (65.0, 28), (78.0, 40), (88.0, 55)],
+    "dorm": [(45.0, 18), (65.0, 28), (80.0, 40), (90.0, 55)],
+    "dorm_game": [(45.0, 28), (62.0, 42), (75.0, 62), (85.0, 82)],
     "office": [(45.0, 22), (62.0, 32), (75.0, 48), (85.0, 65), (92.0, 80)],
     "ai": [(45.0, 32), (60.0, 48), (72.0, 68), (82.0, 88), (90.0, 100)],
     "game": [(45.0, 35), (58.0, 52), (70.0, 72), (80.0, 90), (88.0, 100)],
+    "unlimited": [(45.0, 45), (58.0, 65), (70.0, 85), (78.0, 100)],
 }
 
 # (water_temp_c, rad_fan_pwm_pct) piecewise linear curves by jlpower profile
@@ -78,18 +83,24 @@ WATER_FAN_CURVES: dict[str, list[tuple[float, int]]] = {
     "silent": [(26.0, 20), (32.0, 28), (38.0, 42), (44.0, 58)],
     "battery": [(26.0, 15), (32.0, 24), (38.0, 36), (44.0, 50)],
     "present": [(26.0, 22), (32.0, 34), (38.0, 50), (44.0, 68)],
+    "dorm": [(26.0, 22), (32.0, 32), (38.0, 46), (44.0, 62)],
+    "dorm_game": [(26.0, 28), (32.0, 44), (37.0, 68), (42.0, 88), (45.0, 100)],
     "office": [(26.0, 25), (32.0, 38), (38.0, 58), (44.0, 80)],
     "ai": [(26.0, 30), (32.0, 48), (37.0, 72), (42.0, 95), (45.0, 100)],
     "game": [(26.0, 32), (32.0, 52), (37.0, 78), (42.0, 100)],
+    "unlimited": [(26.0, 45), (32.0, 68), (36.0, 90), (40.0, 100)],
 }
 
 WATER_PUMP_BASE: dict[str, int] = {
     "silent": 50,
     "battery": 50,
     "present": 60,
+    "dorm": 55,
+    "dorm_game": 75,
     "office": 60,
     "ai": 85,
     "game": 85,
+    "unlimited": 100,
 }
 
 _RE_MODE = re.compile(r"^\s*([a-zA-Z0-9_-]+)")
@@ -272,7 +283,7 @@ def read_gpu_temp_safe(profile: str, gpu_rpm: int | None) -> float | None:
     if pstate != "D0":
         return None
     # If not in heavy mode and GPU fan is 0 RPM, let NVIDIA RTD3 idle cleanly without querying
-    if profile not in ("game", "ai") and (gpu_rpm is None or gpu_rpm <= 0):
+    if profile not in _HEAVY_PROFILES and (gpu_rpm is None or gpu_rpm <= 0):
         return None
     try:
         out = subprocess.check_output(
@@ -290,7 +301,7 @@ def read_gpu_temp_safe(profile: str, gpu_rpm: int | None) -> float | None:
         util = float(first[1].strip()) if len(first) > 1 else 0.0
         pwr = float(first[2].strip()) if len(first) > 2 else 0.0
         # If idle in D0, do not treat stale wake reading as hot driver
-        if util == 0.0 and pwr < 15.0 and profile not in ("game", "ai"):
+        if util == 0.0 and pwr < 15.0 and profile not in _HEAVY_PROFILES:
             return None
         return temp_c
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
@@ -349,9 +360,9 @@ def compute_target_pwm(
     # Chassis fan boost: if internal fans spin fast (>= 3600 RPM), assist with positive pressure
     max_rpm = max((r for r in (cpu_rpm, gpu_rpm) if r is not None), default=0)
     if max_rpm >= 4500:
-        target = max(target, 80 if profile in ("game", "ai") else 60)
+        target = max(target, 80 if profile in _HEAVY_PROFILES else 60)
     elif max_rpm >= 3600:
-        target = max(target, 60 if profile in ("game", "ai") else 45)
+        target = max(target, 60 if profile in _HEAVY_PROFILES else 45)
 
     return _smooth_duty(target, prev_pwm, low_clamp=0)
 
