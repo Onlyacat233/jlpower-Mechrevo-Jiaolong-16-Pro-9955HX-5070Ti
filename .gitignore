@@ -4,3 +4,4 @@ dsdt.dat
 logs/*.log
 awa/
 rtx5070ti_linux_power_unlock_handoff.md
+result.json

@@ -14,3 +14,22 @@
 - 每次改动后运行：
   `python3 -m unittest discover -s tests -p 'test_*.py' -v`
 - 注意仓库文件与 `/usr/local/bin/`、`/usr/lib/jlpower/` 独立；改动了已安装的二进制/库且未执行 root 安装时，须明确提醒用户同步安装（如 `sudo install -m 755 ...` 或 `sudo ./install.sh`）并重启旧常驻进程。
+
+## 4. EC / ACPI 安全与内核模块约束
+- **严禁触发 `OEMG(0x0300)` / `IGPS`**：在独显直连或无前置检查时，不得触发独显 PCIe 热拔出/D3 断电。
+- **严禁向未知 EC 地址盲写**：任何 `WKBC` / `SCMD` / `ECRW` 写入前，必须先通过 DSDT/驱动源码核对或只读差分确认位掩码与合法值；所有软件风扇与辅助控制优先经由 BIOS `ECMX` 互斥通道（`\_SB.AMW0.RKBC`/`WKBC`）或已验证驱动 sysfs 执行，不得裸写 `/sys/kernel/debug/ec/ec0/io` 造成端口竞争。
+- **DKMS 驱动补丁原则**：本地定制 `uniwill-laptop` DKMS 源码与补丁须同步归档至仓库 `tools/` 目录；任何版本更新不得重新放开 `0x0741 bit0`（`enable_manual_ctrl` 默认必须为 `0`），确保物理性能切换键不受屏蔽。
+
+## 5. Git 分支工作流与迭代开发规范
+- **分支策略**：禁止在 `main` 上直接堆积未验证代码；所有新特性、缺陷修复、调优实验与文档大改均需从 `main` 切出短寿命分支：
+  - `feat/<topic>`（新功能/驱动适配）
+  - `fix/<topic>`（Bug 修复）
+  - `tune/<topic>`（功耗/频率/V-F 甜点标定）
+  - `docs/<topic>`（文档更新）
+- **提交规范（Conventional Commits）**：使用 `feat:`、`fix:`、`perf:`、`tune:`、`refactor:`、`test:`、`docs:`、`chore:` 前缀；单笔 commit 聚焦单一逻辑主题、可独立回滚；禁止提交临时产物（如 `result.json`、`*.log`、DSDT 裸转储）与凭据。
+- **标准五步迭代闭环**：
+  1. **只读侦察 & 切分支**：先查阅相关源码/文档/DSDT/DKMS 现状，再 `git checkout -b <type>/<topic>`；
+  2. **最小增量开发 + 补丁单测**：保持逻辑简洁不重复，新增或修改逻辑同步在 `tests/` 补充离线测试；
+  3. **离线全量验收**：运行 `python3 -m unittest discover -s tests -p 'test_*.py' -v`，确保全部通过；
+  4. **实机验证 & 同步安装**：将改动同步至 `/etc/jlpower/`、`/usr/local/bin/`、`/usr/lib/jlpower/`（或 DKMS），重启 `jlpowerd` 实测确认物理键、`D3cold` 与核心功能正常；
+  5. **文档 & Git 合入**：更新 `docs/` 对应章节及 `docs/07-交接文档.md` 迭代记录 → `git commit` → 以 `git merge --no-ff <branch>` 合回 `main` 并清理已合并分支。
