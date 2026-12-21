@@ -86,9 +86,9 @@ PAGE_PLACEHOLDERS: dict[str, tuple[str, str, str, str]] = {
     ),
     "gpu": (
         "NVIDIA 显卡调优",
-        "Dynamic Boost、cTGP Offset、核心与显存偏移，以及交互式 V/F 曲线节点编辑器；D3cold 时自动锁定为只读。",
+        "Dynamic Boost、cTGP Offset、核心与显存偏移，以及微星小飞机风格 频率/电压 V/F 曲线编辑器；D3cold 时自动锁定为只读。",
         "Phase 3",
-        "Dynamic Boost / cTGP 滑块 · Core / Memory Offset · 可拖拽 V/F 曲线编辑器与 cap 封顶线",
+        "Dynamic Boost / cTGP 滑块 · Core / Memory Offset · 微星小飞机风格 V/F 点表曲线与锁频拉平",
     ),
     "cooling": (
         "散热与外置水冷协同",

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -24,7 +25,10 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
 
+from jlpower.nvapi_vf import VfPoint  # noqa: E402
 from jlpower_gui import profile_store  # noqa: E402
+from jlpower_gui.dbus_bridge import DbusBridge  # noqa: E402
+from jlpower_gui.pages.gpu_page import GpuPage  # noqa: E402
 from jlpower_gui.profile_store import (  # noqa: E402
     REMOVE,
     ProfileStoreError,
@@ -32,7 +36,9 @@ from jlpower_gui.profile_store import (  # noqa: E402
     save_profile_updates,
     update_profile_text,
 )
+from jlpower_gui.theme import ThemeManager  # noqa: E402
 from jlpower_gui.widgets.curve_editor import CurveEditor  # noqa: E402
+from jlpower_gui.widgets.vf_curve_editor import VfCurveEditor  # noqa: E402
 
 SAMPLE_PROFILES = '''# 场景档位定义
 [profiles.game]
@@ -51,10 +57,18 @@ cpu_co = -15
 
 
 class _FakeMouseEvent:
-    def __init__(self, pos: QPointF, button: Any, event_type: Any) -> None:
+    def __init__(
+        self,
+        pos: QPointF,
+        button: Any,
+        event_type: Any,
+        *,
+        modifiers: Any = Qt.KeyboardModifier.NoModifier,
+    ) -> None:
         self._pos = pos
         self._button = button
         self._type = event_type
+        self._modifiers = modifiers
         self.accepted = False
 
     def position(self) -> QPointF:
@@ -66,6 +80,9 @@ class _FakeMouseEvent:
     def type(self) -> Any:
         return self._type
 
+    def modifiers(self) -> Any:
+        return self._modifiers
+
     def accept(self) -> None:
         self.accepted = True
 
@@ -74,17 +91,20 @@ class _FakeMouseEvent:
 
 
 def _mouse_event(
-    editor: CurveEditor,
+    editor: Any,
     view_x: float,
     view_y: float,
     *,
     button: Any = Qt.MouseButton.LeftButton,
     event_type: Any = QEvent.Type.MouseButtonPress,
+    modifiers: Any = Qt.KeyboardModifier.NoModifier,
 ) -> _FakeMouseEvent:
     view_box = editor._plot_item.getViewBox()
     scene_pos = view_box.mapViewToScene(QPointF(view_x, view_y))
     viewport_pos = editor._plot_widget.mapFromScene(scene_pos)
-    return _FakeMouseEvent(QPointF(viewport_pos), button, event_type)
+    return _FakeMouseEvent(
+        QPointF(viewport_pos), button, event_type, modifiers=modifiers
+    )
 
 
 class TestCurveEditorData(unittest.TestCase):
@@ -230,6 +250,139 @@ class TestCurveEditorData(unittest.TestCase):
         self.assertNotIn([900, 200], self.editor.points())
 
 
+class TestAfterburnerVfCurveEditor(unittest.TestCase):
+    def setUp(self) -> None:
+        self.editor = VfCurveEditor()
+        self.editor.resize(760, 420)
+        self.editor.show()
+        _APP.processEvents()
+
+    def tearDown(self) -> None:
+        self.editor.close()
+        self.editor.deleteLater()
+        _APP.processEvents()
+
+    def test_renders_real_freq_vs_volt_and_ai_cap(self) -> None:
+        self.assertGreaterEqual(self.editor.point_count(), 90)
+        self.assertEqual(self.editor.stock_source(), "reference")
+        self.editor.set_config(
+            {
+                "protect_below_mv": 650,
+                "knots": [[650, 0], [750, 330], [880, 360], [950, 375], [1050, 375]],
+                "cap_mhz": 3150,
+            }
+        )
+        self.assertEqual(self.editor.cap(), 3150)
+        self.assertTrue(self.editor._cap_line.isVisible())
+        self.assertAlmostEqual(self.editor._cap_line.value(), 3150.0)
+        self.assertLessEqual(max(self.editor._target_ys), 3150.1)
+        self.assertEqual(self.editor._plot_item.getAxis("left").labelText, "Frequency, MHz")
+        self.assertEqual(self.editor._plot_item.getAxis("bottom").labelText, "Voltage, mV")
+
+    def test_single_point_drag_shift_drag_and_flatten(self) -> None:
+        self.editor.set_config({"protect_below_mv": 650, "offset_mhz": 0})
+        _APP.processEvents()
+        # 选中约 850 mV 点位（index 64, stock 2235 MHz）
+        pos_850 = next(
+            i for i, pt in enumerate(self.editor._active_points) if int(round(pt.volt_mv)) == 850
+        )
+        pt_850 = self.editor._active_points[pos_850]
+        self.assertTrue(self.editor.move_point_frequency(pos_850, pt_850.freq_mhz + 150.0))
+        cfg = self.editor.vf_config()
+        self.assertEqual(cfg["point_deltas"][str(pt_850.index)], 150)
+
+        # Shift + 拖拽整体上移 +30 MHz（通过鼠标事件验证非累计偏差）
+        _APP.processEvents()
+        vx = self.editor._xs[pos_850]
+        vy = self.editor._target_ys[pos_850]
+        press = _mouse_event(
+            self.editor,
+            vx,
+            vy,
+            modifiers=Qt.KeyboardModifier.ShiftModifier,
+        )
+        self.assertTrue(self.editor._handle_press(press))
+        move = _mouse_event(
+            self.editor,
+            vx,
+            vy + 30.0,
+            event_type=QEvent.Type.MouseMove,
+            modifiers=Qt.KeyboardModifier.ShiftModifier,
+        )
+        self.assertTrue(self.editor._handle_move(move))
+        release = _mouse_event(
+            self.editor,
+            vx,
+            vy + 30.0,
+            event_type=QEvent.Type.MouseButtonRelease,
+        )
+        self.editor.eventFilter(self.editor._plot_widget.viewport(), release)
+        cfg_shifted = self.editor.vf_config()
+        self.assertEqual(cfg_shifted["offset_mhz"], 30)
+        self.assertEqual(cfg_shifted["point_deltas"][str(pt_850.index)], 180)
+
+        # 双击节点从此点锁频拉平
+        caps: list[int] = []
+        self.editor.capChanged.connect(caps.append)
+        _APP.processEvents()
+        dbl = _mouse_event(
+            self.editor,
+            self.editor._xs[pos_850],
+            self.editor._target_ys[pos_850],
+            event_type=QEvent.Type.MouseButtonDblClick,
+        )
+        self.assertTrue(self.editor._handle_double_click(dbl))
+        expected_cap = int(round(pt_850.freq_mhz + 180))
+        self.assertEqual(caps[-1], expected_cap)
+        self.assertEqual(self.editor.cap(), expected_cap)
+        self.assertLessEqual(max(self.editor._target_ys[pos_850:]), expected_cap + 0.1)
+
+        # 重置与只读锁定
+        self.editor.reset_curve()
+        self.assertEqual(self.editor.vf_config(), {"protect_below_mv": 650})
+        self.editor.set_read_only(True)
+        self.assertFalse(self.editor.move_point_frequency(pos_850, 2600.0))
+        self.assertFalse(self.editor.shift_curve(15.0))
+        self.assertFalse(self.editor.flatten_btn.isEnabled())
+
+    def test_gpu_page_live_dump_and_toml_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            theme = ThemeManager(settings_path=Path(td) / "settings.toml")
+            bridge = DbusBridge()
+            sample_dump = {
+                "ok": True,
+                "skipped": False,
+                "power_state": "D0",
+                "points": [
+                    {"index": 32, "volt_uv": 650000, "freq_khz": 1170000, "delta_khz": 0},
+                    {"index": 64, "volt_uv": 850000, "freq_khz": 2535000, "delta_khz": 300000},
+                    {"index": 80, "volt_uv": 950000, "freq_khz": 2887000, "delta_khz": 300000},
+                ],
+            }
+            page = GpuPage(theme, bridge, vf_dumper=lambda: sample_dump)
+            try:
+                page._load_profile("ai", force=True)
+                page._set_dgpu_state("D0", False)
+                deadline = time.monotonic() + 2.0
+                while page.editor.stock_source() != "live" and time.monotonic() < deadline:
+                    _APP.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(page.editor.stock_source(), "live")
+                self.assertEqual(page.editor.point_count(), 3)
+                self.assertTrue(page.editor.move_point_frequency(1, 2505.0))
+                updates = page._build_updates()
+                self.assertIsNotNone(updates)
+                assert updates is not None
+                self.assertIn("dgpu_vf", updates)
+                text = format_toml_value(updates["dgpu_vf"])
+                parsed = tomllib.loads("v = " + text)["v"]
+                self.assertEqual(parsed, updates["dgpu_vf"])
+            finally:
+                page.close()
+                page.deleteLater()
+                _APP.processEvents()
+
+
 class TestProfileTomlSerialization(unittest.TestCase):
     def test_format_toml_value_roundtrip(self) -> None:
         cases = [
@@ -247,6 +400,7 @@ class TestProfileTomlSerialization(unittest.TestCase):
                 "protect_below_mv": 650,
                 "knots": [[650, 0], [750, 330]],
                 "cap_mhz": 3050,
+                "point_deltas": {"64": 330, "80": 375},
             },
             {"min": -5, "low": -5, "med": -10, "high": -5, "max": 0},
         ]
