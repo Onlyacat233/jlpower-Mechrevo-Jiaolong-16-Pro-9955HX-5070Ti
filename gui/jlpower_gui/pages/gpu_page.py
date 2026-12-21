@@ -4,7 +4,7 @@
   并在页面顶部显示休眠占位条；
 * 支持编辑 Dynamic Boost（``dgpu_powerd``）、cTGP Offset（``ctgp_offset``）、
   Core / Mem Offset、Core Max（``dgpu_core_max``）、``dgpu_vf.cap_mhz`` 与
-  可拖拽 V/F ``knots``（:class:`CurveEditor`）；
+  微星小飞机风格 ``频率 vs 电压`` V/F 曲线编辑器（:class:`VfCurveEditor`）；
 * 保存写入 ``profiles.toml``（无权限时 ``pkexec`` 原子写入）并触发
   ``Reload`` + ``Reapply``；
 * 当前档位为宿舍档（``dorm`` / ``dorm_game``）时提示不要锁 ``dgpu_mem_max``
@@ -13,12 +13,14 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
-from typing import Any
+import sys
+from typing import Any, Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -43,18 +45,41 @@ from ..profile_store import (
 from ..telemetry import TelemetryService
 from ..theme import ThemeManager
 from ..widgets.cards import MetricCard, StatusBadge
-from ..widgets.curve_editor import CurveEditor
+from ..widgets.vf_curve_editor import VfCurveEditor
 
-DEFAULT_VF_KNOTS: list[list[int]] = [
-    [650, 0],
-    [750, 330],
-    [880, 360],
-    [950, 375],
-    [1050, 375],
-]
-VF_X_RANGE = (650, 1050)
-VF_Y_RANGE = (-100, 500)
+_REPO_LIB = Path(__file__).resolve().parents[3] / "lib"
+if _REPO_LIB.is_dir() and str(_REPO_LIB) not in sys.path:
+    sys.path.insert(0, str(_REPO_LIB))
+
+from jlpower import nvapi_vf  # noqa: E402
+from jlpower.nvapi_vf import VfPoint  # noqa: E402
+
 DEFAULT_PROTECT_BELOW_MV = 650
+
+
+class _VfDumpSignals(QObject):
+    finished = Signal(dict)
+
+
+class _VfDumpTask(QRunnable):
+    def __init__(
+        self,
+        fn: Callable[[], dict[str, Any]],
+        signals: _VfDumpSignals,
+    ) -> None:
+        super().__init__()
+        self._fn = fn
+        self._signals = signals
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "skipped": False, "detail": str(exc), "points": []}
+        try:
+            self._signals.finished.emit(res if isinstance(res, dict) else {"ok": False})
+        except RuntimeError:
+            pass
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -106,6 +131,8 @@ class GpuPage(QWidget):
         bridge: DbusBridge,
         telemetry: TelemetryService | None = None,
         parent: QWidget | None = None,
+        *,
+        vf_dumper: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("PageRoot")
@@ -125,7 +152,12 @@ class GpuPage(QWidget):
 
         self._dgpu_state: str | None = None
         self._dgpu_sleeping: bool | None = None
-        self._vf_extra: dict[str, Any] = {}
+        self._vf_draft: dict[str, Any] = {}
+        self._vf_dumper = vf_dumper or (lambda: nvapi_vf.run_isolated("dump"))
+        self._vf_dump_inflight = False
+        self._vf_live_synced = False
+        self._vf_dump_signals = _VfDumpSignals(self)
+        self._vf_dump_signals.finished.connect(self._on_vf_dump_finished)
         self._metrics: dict[str, MetricCard] = {}
         self._edit_widgets: list[QWidget] = []
 
@@ -326,17 +358,17 @@ class GpuPage(QWidget):
 
         vf_head = QHBoxLayout()
         vf_head.setSpacing(8)
-        vf_title = QLabel("V/F 曲线（dgpu_vf）", vf_card)
+        vf_title = QLabel("V/F 曲线编辑器（微星小飞机模式 · dgpu_vf）", vf_card)
         vf_title.setObjectName("SectionTitle")
         self.vf_enable = QCheckBox("启用 dgpu_vf 曲线", vf_card)
         self.vf_enable.setToolTip(
-            "勾选后保存会写入 dgpu_vf；取消勾选并保存会从当前档位移除 dgpu_vf"
+            "勾选后保存会写入 dgpu_vf；取消勾选仅按 Core Offset + Core Max 预览，保存会移除 dgpu_vf"
         )
         cap_label = QLabel("cap_mhz", vf_card)
         cap_label.setObjectName("FieldLabel")
         self.cap_spin = QSpinBox(vf_card)
         self.cap_spin.setRange(0, 5000)
-        self.cap_spin.setSingleStep(50)
+        self.cap_spin.setSingleStep(15)
         self.cap_spin.setSuffix(" MHz")
         self.cap_spin.setSpecialValueText("回退 Core Max")
         self.cap_spin.setFixedWidth(130)
@@ -350,30 +382,13 @@ class GpuPage(QWidget):
         vf_head.addWidget(self.cap_spin)
         vf_layout.addLayout(vf_head)
 
-        vf_hint = QLabel(
-            "纵轴为相对出厂曲线的核心频率偏移（+MHz）；拖拽节点编辑 knots，"
-            "双击空白新增、右键节点删除；cap 高于可视范围时封顶参考线贴顶显示。",
+        self.editor = VfCurveEditor(
             vf_card,
-        )
-        vf_hint.setObjectName("SectionHint")
-        vf_hint.setWordWrap(True)
-        vf_layout.addWidget(vf_hint)
-
-        self.editor = CurveEditor(
-            vf_card,
-            x_range=VF_X_RANGE,
-            y_range=VF_Y_RANGE,
-            min_points=2,
-            max_points=8,
-            snap=5,
-            cap_unit="MHz",
-            x_label="电压 (mV)",
-            y_label="偏移 (MHz)",
             theme=self.theme,
         )
         vf_layout.addWidget(self.editor, 1)
 
-        self.knots_label = QLabel("knots = []", vf_card)
+        self.knots_label = QLabel("dgpu_vf: —", vf_card)
         self.knots_label.setObjectName("SectionHint")
         self.knots_label.setWordWrap(True)
         vf_layout.addWidget(self.knots_label)
@@ -399,7 +414,9 @@ class GpuPage(QWidget):
         self.core_max_spin.valueChanged.connect(self._on_form_edited)
         self.vf_enable.toggled.connect(self._on_vf_toggle)
         self.cap_spin.valueChanged.connect(self._on_cap_changed)
-        self.editor.pointsChanged.connect(self._on_knots_changed)
+        self.editor.curveChanged.connect(self._on_vf_curve_changed)
+        self.editor.capChanged.connect(self._on_editor_cap_changed)
+        self.editor.refreshRequested.connect(self._request_vf_dump)
 
     def _field(self, title: str, widget: QWidget) -> QWidget:
         box = QWidget(self)
@@ -477,24 +494,17 @@ class GpuPage(QWidget):
 
             vf = profile.get("dgpu_vf") if isinstance(profile.get("dgpu_vf"), dict) else None
             self.vf_enable.setChecked(bool(vf))
-            self._vf_extra = {
-                key: value
-                for key, value in (vf or {}).items()
-                if key not in ("knots", "cap_mhz")
-            }
-            knots: list[list[int]] = []
-            if vf and isinstance(vf.get("knots"), (list, tuple)):
-                for item in vf["knots"]:
-                    if isinstance(item, (list, tuple)) and len(item) >= 2:
-                        try:
-                            knots.append([int(float(item[0])), int(float(item[1]))])
-                        except (TypeError, ValueError):
-                            continue
-            if not knots:
-                knots = [list(point) for point in DEFAULT_VF_KNOTS]
-            self.editor.set_points(knots)
+            if vf:
+                self._vf_draft = copy.deepcopy(vf)
+                if "protect_below_mv" not in self._vf_draft:
+                    self._vf_draft["protect_below_mv"] = DEFAULT_PROTECT_BELOW_MV
+            else:
+                self._vf_draft = self._seed_vf_from_form(
+                    core_offset=int(self.core_offset_spin.value())
+                )
             cap = _clamp_int(_as_int((vf or {}).get("cap_mhz"), 0), 0, 5000)
             self.cap_spin.setValue(cap)
+            self._sync_editor_from_state()
         finally:
             self._loading = False
 
@@ -524,7 +534,7 @@ class GpuPage(QWidget):
         else:
             self.dorm_hint.hide()
 
-        self._on_knots_changed(self.editor.points())
+        self._update_vf_summary()
         self._update_vf_enabled_state()
         self._update_metrics()
         self._update_action_state()
@@ -563,12 +573,21 @@ class GpuPage(QWidget):
             self._set_dgpu_state(state_text, sleeping)
         elif isinstance(state, str) and state:
             self._set_dgpu_state(state, state != "D0")
+        clk = dgpu.get("clock_mhz") if not self._dgpu_sleeping else None
+        self.editor.set_live_clock_mhz(
+            float(clk) if isinstance(clk, (int, float)) and clk > 0 else None
+        )
 
     def _set_dgpu_state(self, state: str, sleeping: bool) -> None:
+        was_sleeping = self._dgpu_sleeping
         if state == self._dgpu_state and bool(sleeping) == self._dgpu_sleeping:
             return
         self._dgpu_state = state
         self._dgpu_sleeping = bool(sleeping)
+        if self._dgpu_sleeping:
+            self.editor.set_live_clock_mhz(None)
+        elif was_sleeping is not False and not self._vf_live_synced:
+            self._request_vf_dump()
         self._update_write_lock()
         self._update_metrics()
 
@@ -622,6 +641,102 @@ class GpuPage(QWidget):
         )
 
     # ---------------------------------------------------------- 指标 / 预览 ----
+    def _seed_vf_from_form(self, *, core_offset: int) -> dict[str, Any]:
+        seeded: dict[str, Any] = {"protect_below_mv": DEFAULT_PROTECT_BELOW_MV}
+        if core_offset:
+            seeded["offset_mhz"] = int(core_offset)
+        return seeded
+
+    def _normalized_vf_dict(self, raw: dict[str, Any]) -> dict[str, Any]:
+        merged = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+        if "protect_below_mv" not in merged:
+            merged["protect_below_mv"] = DEFAULT_PROTECT_BELOW_MV
+        cap = int(merged.get("cap_mhz") or 0)
+        if cap > 0:
+            merged["cap_mhz"] = cap
+        else:
+            merged.pop("cap_mhz", None)
+        pdeltas = merged.get("point_deltas")
+        if isinstance(pdeltas, dict):
+            cleaned_pd: dict[str, int | float] = {}
+            for k, v in sorted(pdeltas.items(), key=lambda kv: int(kv[0])):
+                cleaned_pd[str(k)] = int(v) if abs(float(v) - round(float(v))) < 1e-6 else round(float(v), 1)
+            if cleaned_pd:
+                merged["point_deltas"] = cleaned_pd
+            else:
+                merged.pop("point_deltas", None)
+        order = (
+            "protect_below_mv",
+            "ramp_end_mv",
+            "offset_mhz",
+            "knots",
+            "cap_mhz",
+            "point_deltas",
+            "step_khz",
+        )
+        ordered: dict[str, Any] = {}
+        for key in order:
+            if key in merged:
+                ordered[key] = merged[key]
+        for key, value in merged.items():
+            if key not in ordered:
+                ordered[key] = value
+        return ordered
+
+    def _sync_editor_from_state(self) -> None:
+        core_max = int(self.core_max_spin.value())
+        fallback = core_max if core_max > 0 else None
+        if self.vf_enable.isChecked():
+            cfg = self._normalized_vf_dict(self._vf_draft)
+            cap = int(self.cap_spin.value())
+            if cap > 0:
+                cfg["cap_mhz"] = cap
+            else:
+                cfg.pop("cap_mhz", None)
+            self._vf_draft = cfg
+            self.editor.set_config(cfg, fallback_cap_mhz=fallback)
+        else:
+            preview_cfg = self._seed_vf_from_form(
+                core_offset=int(self.core_offset_spin.value())
+            )
+            self.editor.set_config(preview_cfg, fallback_cap_mhz=fallback)
+
+    def _request_vf_dump(self) -> None:
+        if self._vf_dump_inflight or self._dgpu_sleeping is not False:
+            return
+        self._vf_dump_inflight = True
+        self.editor.set_refresh_enabled(False)
+        task = _VfDumpTask(self._vf_dumper, self._vf_dump_signals)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_vf_dump_finished(self, res: dict[str, Any]) -> None:
+        self._vf_dump_inflight = False
+        self.editor.set_refresh_enabled(not self._is_locked())
+        if not isinstance(res, dict) or not res.get("ok") or res.get("skipped"):
+            return
+        raw_pts = res.get("points")
+        if not isinstance(raw_pts, list) or not raw_pts:
+            return
+        stock_pts: list[VfPoint] = []
+        for item in raw_pts:
+            if not isinstance(item, dict):
+                continue
+            try:
+                freq = int(item["freq_khz"]) - int(item.get("delta_khz", 0))
+                stock_pts.append(
+                    VfPoint(
+                        index=int(item["index"]),
+                        freq_khz=max(180000, freq),
+                        volt_uv=int(item["volt_uv"]),
+                        delta_khz=0,
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        if stock_pts:
+            self._vf_live_synced = True
+            self.editor.set_stock_points(stock_pts, source="live")
+
     def _effective_cap(self) -> int | None:
         cap = int(self.cap_spin.value())
         if cap > 0:
@@ -629,27 +744,65 @@ class GpuPage(QWidget):
         core_max = int(self.core_max_spin.value())
         return core_max if core_max > 0 else None
 
-    def _on_knots_changed(self, points: Any) -> None:
+    def _update_vf_summary(self) -> None:
+        if not self.vf_enable.isChecked():
+            core_off = int(self.core_offset_spin.value())
+            core_max = int(self.core_max_spin.value())
+            cap_txt = f"{core_max} MHz" if core_max > 0 else "不限"
+            self.knots_label.setText(
+                f"dgpu_vf 未启用（预览当前 NVML 全局偏移 {core_off:+d} MHz · 封顶 {cap_txt}）"
+            )
+            return
+        cfg = self._normalized_vf_dict(self._vf_draft)
+        parts: list[str] = []
+        knots = cfg.get("knots")
+        if isinstance(knots, list) and knots:
+            parts.append(f"knots={len(knots)} 段（{knots[0][0]}→{knots[-1][0]} mV）")
+        elif "offset_mhz" in cfg:
+            parts.append(f"基础偏移 {cfg['offset_mhz']:+} MHz")
+        pdeltas = cfg.get("point_deltas")
+        if isinstance(pdeltas, dict) and pdeltas:
+            parts.append(f"逐点精调 {len(pdeltas)} 点")
+        cap = cfg.get("cap_mhz")
+        if cap:
+            parts.append(f"cap={cap} MHz")
+        else:
+            core_max = int(self.core_max_spin.value())
+            parts.append(f"回退 Core Max={core_max} MHz" if core_max > 0 else "无封顶")
+        self.knots_label.setText("dgpu_vf：" + " · ".join(parts))
+
+    def _on_vf_curve_changed(self, cfg: dict[str, Any]) -> None:
         if self._loading:
             return
-        self.knots_label.setText(
-            "knots = " + json.dumps(points, ensure_ascii=False)
-        )
-        self._update_cap_line()
+        self._vf_draft = self._normalized_vf_dict(cfg)
+        self._update_vf_summary()
+        self._update_metrics()
+
+    def _on_editor_cap_changed(self, cap: int) -> None:
+        if self._loading:
+            return
+        self.cap_spin.blockSignals(True)
+        self.cap_spin.setValue(_clamp_int(int(cap), 0, 5000))
+        self.cap_spin.blockSignals(False)
+        self._update_vf_summary()
         self._update_metrics()
 
     def _update_cap_line(self) -> None:
+        core_max = int(self.core_max_spin.value())
+        fallback = core_max if core_max > 0 else None
         if self.vf_enable.isChecked():
-            self.editor.set_cap(self._effective_cap())
+            cap = int(self.cap_spin.value())
+            self.editor.set_cap_split(cap if cap > 0 else None, fallback)
         else:
-            self.editor.set_cap(None)
+            self._sync_editor_from_state()
 
     def _update_vf_enabled_state(self) -> None:
         locked = self._is_locked()
         enabled = self.vf_enable.isChecked()
         self.cap_spin.setEnabled(not locked and enabled)
         self.editor.set_read_only(locked or not enabled)
-        self._update_cap_line()
+        self.editor.set_refresh_enabled(not locked and not self._vf_dump_inflight)
+        self._update_vf_summary()
 
     def _update_metrics(self) -> None:
         state = self._dgpu_state
@@ -696,6 +849,7 @@ class GpuPage(QWidget):
         if self._loading:
             return
         self._update_cap_line()
+        self._update_vf_summary()
         self._update_metrics()
 
     def _on_ctgp_slider_changed(self, value: int) -> None:
@@ -714,16 +868,27 @@ class GpuPage(QWidget):
         self.ctgp_slider.blockSignals(False)
         self._update_metrics()
 
-    def _on_vf_toggle(self, _checked: bool) -> None:
+    def _on_vf_toggle(self, checked: bool) -> None:
         if self._loading:
             return
+        if checked and not self._vf_draft:
+            self._vf_draft = self._seed_vf_from_form(
+                core_offset=int(self.core_offset_spin.value())
+            )
+        self._sync_editor_from_state()
         self._update_vf_enabled_state()
         self._update_metrics()
 
     def _on_cap_changed(self, _value: int) -> None:
         if self._loading:
             return
+        cap = int(self.cap_spin.value())
+        if cap > 0:
+            self._vf_draft["cap_mhz"] = cap
+        else:
+            self._vf_draft.pop("cap_mhz", None)
         self._update_cap_line()
+        self._update_vf_summary()
         self._update_metrics()
 
     # ---------------------------------------------------------- 保存并应用 ----
@@ -760,36 +925,17 @@ class GpuPage(QWidget):
             profile.get("dgpu_vf") if isinstance(profile.get("dgpu_vf"), dict) else None
         )
         if self.vf_enable.isChecked():
-            knots = self.editor.points()
-            if len(knots) < 2:
-                self._set_inline_status("V/F 曲线至少需要 2 个节点。", "danger")
-                return None
-            merged: dict[str, Any] = dict(self._vf_extra)
-            merged["knots"] = knots
+            ordered = self._normalized_vf_dict(self.editor.vf_config())
             cap = int(self.cap_spin.value())
             if cap > 0:
-                merged["cap_mhz"] = cap
+                ordered["cap_mhz"] = cap
             else:
-                merged.pop("cap_mhz", None)
-            if "protect_below_mv" not in merged:
-                merged["protect_below_mv"] = DEFAULT_PROTECT_BELOW_MV
-            order = (
-                "protect_below_mv",
-                "ramp_end_mv",
-                "offset_mhz",
-                "knots",
-                "cap_mhz",
-                "point_deltas",
-                "step_khz",
+                ordered.pop("cap_mhz", None)
+            ordered = self._normalized_vf_dict(ordered)
+            norm_existing = (
+                self._normalized_vf_dict(existing_vf) if existing_vf is not None else None
             )
-            ordered: dict[str, Any] = {}
-            for key in order:
-                if key in merged:
-                    ordered[key] = merged[key]
-            for key, value in merged.items():
-                if key not in ordered:
-                    ordered[key] = value
-            if ordered != existing_vf:
+            if ordered != norm_existing:
                 updates["dgpu_vf"] = ordered
         elif existing_vf is not None:
             updates["dgpu_vf"] = REMOVE
