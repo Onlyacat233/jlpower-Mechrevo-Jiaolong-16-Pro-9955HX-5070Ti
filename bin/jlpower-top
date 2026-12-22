@@ -22,6 +22,17 @@ import tomllib
 import unicodedata
 from collections import deque
 
+for _p in (
+    os.environ.get("JLPOWER_LIB"),
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
+    "/usr/lib/jlpower",
+):
+    if _p and os.path.isdir(os.path.join(_p, "jlpower")) and _p not in sys.path:
+        sys.path.insert(0, os.path.abspath(_p))
+        break
+
+from jlpower.core import estimate_ac_wall_w, read_wall_power_params  # noqa: E402
+
 RAPL_PKG = "/sys/class/powercap/intel-rapl:0/energy_uj"
 RAPL_CORE = "/sys/class/powercap/intel-rapl:0:0/energy_uj"
 RAPL_RANGE = 65532610987
@@ -95,23 +106,23 @@ def drm_owner() -> str:
 _EC_LOCK = "/run/jlpower/ec.lock"
 
 
-def _platform_overhead() -> float:
+def _wall_params() -> tuple[float, float]:
     etc = os.environ.get("JLPOWER_ETC", "/etc/jlpower")
     now = time.monotonic()
     cached_t = _STATIC_CACHE.get("overhead_t", -1.0)
-    if _STATIC_CACHE.get("overhead_etc") == etc and now - float(cached_t) < 60.0:
-        return float(_STATIC_CACHE["overhead"])
-    val = 10.0
-    try:
-        with open(os.path.join(etc, "jlpower.toml"), "rb") as fh:
-            cfg = tomllib.load(fh)
-        val = float((cfg.get("general") or {}).get("platform_overhead_w", 10.0))
-    except (OSError, tomllib.TOMLDecodeError, ValueError):
-        pass
-    _STATIC_CACHE["overhead"] = val
+    cached_val = _STATIC_CACHE.get("wall_params")
+    if _STATIC_CACHE.get("overhead_etc") == etc and isinstance(cached_val, tuple) and now - float(cached_t) < 60.0:
+        return float(cached_val[0]), float(cached_val[1])
+    val = read_wall_power_params(etc)
+    _STATIC_CACHE["wall_params"] = val
+    _STATIC_CACHE["overhead"] = val[0]
     _STATIC_CACHE["overhead_etc"] = etc
     _STATIC_CACHE["overhead_t"] = now
     return val
+
+
+def _platform_overhead() -> float:
+    return _wall_params()[0]
 
 
 def ec_read(addr: int):
@@ -912,9 +923,19 @@ def collect(
     if include_msr:
         _prev["pmtable"] = pmt
 
-    total = bat["w"] if bat["measured"] else (
-        round((cpu_w or 0) + (dg.get("power") or 0) + (igpu or 0) + _platform_overhead(), 2)
-        if cpu_w is not None else None)
+    if bat["measured"]:
+        total = bat["w"]
+    elif cpu_w is not None:
+        oh_w, ac_eff = _wall_params()
+        charge_w = (bat.get("charge_w") or 0.0) if bat.get("status") == "Charging" else 0.0
+        total = estimate_ac_wall_w(
+            (cpu_w or 0) + (dg.get("power") or 0) + (igpu or 0),
+            charge_w=charge_w,
+            overhead_w=oh_w,
+            ac_efficiency=ac_eff,
+        )
+    else:
+        total = None
 
     return {"cpu": {"pkg": cpu_w, "core": core_w, "soc": soc_w, "core_scope": core_scope,
                     "mhz": (num("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") or 0) / 1000,
@@ -1638,7 +1659,7 @@ def main() -> int:
               f"{int(dg.get('clock') or 0)}/{int(dg.get('mem') or 0)} MHz   {f(dg.get('temp'),1,'℃')}")
         print(f"核显      {f(s['igpu'],3,' W')}")
         print(f"整机      {f(s['total'],1,' W')}  "
-              f"（{'电池实测' if s['src']=='battery' else '分量估算'}）")
+              f"（{'电池实测' if s['src']=='battery' else '墙插估算'}）")
         print(f"温度      Tctl {f(t.get('tctl'),1)}  Tccd1 {f(t.get('tccd1'),1)}  "
               f"Tccd2 {f(t.get('tccd2'),1)} ℃")
         c_rpm, g_rpm = _fan_val(fan.get("rpm")), _fan_val(fan.get("rpm_gpu"))

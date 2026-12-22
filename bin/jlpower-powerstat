@@ -21,6 +21,23 @@ import sys
 import time
 from datetime import datetime
 
+for _p in (
+    os.environ.get("JLPOWER_LIB"),
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
+    "/usr/lib/jlpower",
+):
+    if _p and os.path.isdir(os.path.join(_p, "jlpower")) and _p not in sys.path:
+        sys.path.insert(0, os.path.abspath(_p))
+        break
+
+from jlpower.core import (  # noqa: E402
+    DEFAULT_AC_EFFICIENCY,
+    DEFAULT_PLATFORM_OVERHEAD_W,
+    calibrate_wall_power,
+    estimate_ac_wall_w,
+    read_wall_power_params,
+)
+
 RAPL = "/sys/class/powercap/intel-rapl:0"
 BAT = "/sys/class/power_supply/BAT0"
 
@@ -67,10 +84,14 @@ def igpu_w() -> float | None:
 def bat() -> dict:
     st = rd(f"{BAT}/status")
     out = {"status": st}
-    if st == "Discharging":
+    if st in ("Discharging", "Charging"):
         i_raw, v_raw = rd(f"{BAT}/current_now"), rd(f"{BAT}/voltage_now")
         try:
-            out["power_w"] = abs(int(i_raw)) / 1e6 * int(v_raw) / 1e6
+            w = abs(int(i_raw)) / 1e6 * int(v_raw) / 1e6
+            if st == "Discharging":
+                out["power_w"] = w
+            else:
+                out["charge_w"] = w
         except ValueError:
             pass
     out["capacity"] = rd(f"{BAT}/capacity")
@@ -106,6 +127,7 @@ def profile_info() -> dict:
 
 
 def sample(seconds: int, interval: float, platform_w: float,
+           ac_efficiency: float = DEFAULT_AC_EFFICIENCY,
            progress: bool = False) -> dict:
     rows = []
     n_expected = max(1, int(seconds / interval))
@@ -130,13 +152,21 @@ def sample(seconds: int, interval: float, platform_w: float,
             "dgpu_w": (lambda v: round(v, 2) if v is not None else None)(dgpu_w()),
             "igpu_w": (lambda v: round(v, 3) if v is not None else None)(igpu_w()),
             "bat_w": round(b["power_w"], 2) if "power_w" in b else None,
+            "charge_w": round(b["charge_w"], 2) if "charge_w" in b else 0.0,
             "temp_c": cpu_temp(),
             "mhz": max_mhz(),
         }
         parts = [v for v in (row["cpu_w"], row["dgpu_w"], row["igpu_w"]) if v is not None]
         row["sum_w"] = round(sum(parts), 2)
-        row["est_total_w"] = (round(row["bat_w"], 2) if row["bat_w"] is not None
-                              else round(row["sum_w"] + platform_w, 2))
+        row["est_total_w"] = (
+            round(row["bat_w"], 2) if row["bat_w"] is not None
+            else estimate_ac_wall_w(
+                row["sum_w"],
+                charge_w=row["charge_w"],
+                overhead_w=platform_w,
+                ac_efficiency=ac_efficiency,
+            )
+        )
         row["measured"] = "battery" if row["bat_w"] is not None else "estimate"
         rows.append(row)
         prev_e, prev_t = e, t
@@ -171,14 +201,33 @@ def summarize(rows: list[dict]) -> dict:
     }
 
 
+def _save_general_settings(updates: dict[str, str]) -> None:
+    import pathlib as _pl, re as _re, shutil as _sh
+    pth = _pl.Path(os.environ.get("JLPOWER_ETC", "/etc/jlpower")) / "jlpower.toml"
+    txt = pth.read_text(encoding="utf-8")
+    _sh.copy2(pth, pth.with_suffix(".toml.bak"))
+    for key, val in updates.items():
+        if _re.search(rf"(?m)^{_re.escape(key)}\b", txt):
+            txt = _re.sub(rf"(?m)^{_re.escape(key)}.*$", f"{key} = {val}", txt)
+        else:
+            txt = txt.replace("[general]", f"[general]\n{key} = {val}", 1)
+    tmp = pth.with_suffix(".toml.tmp")
+    tmp.write_text(txt, encoding="utf-8")
+    tmp.replace(pth)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="jlpower-powerstat", description="分源功耗统计")
     ap.add_argument("-d", "--seconds", type=int, default=30, help="采样时长，默认 30 秒")
     ap.add_argument("-i", "--interval", type=float, default=1.0, help="采样间隔，默认 1 秒")
     ap.add_argument("--platform", type=float, default=None,
-                    help="插电时估算用的平台固定开销 (W)；默认读配置，缺省 10")
+                    help=f"插电时直流侧固定开销 (W)；默认读配置，缺省 {DEFAULT_PLATFORM_OVERHEAD_W}")
+    ap.add_argument("--efficiency", type=float, default=None,
+                    help=f"插电适配器+VRM 综合转换效率 (0.50~1.00)；默认读配置，缺省 {DEFAULT_AC_EFFICIENCY}")
     ap.add_argument("--calibrate", action="store_true",
-                    help="在电池供电下实测并写入平台开销（需拔电）")
+                    help="在电池供电下实测并写入直流平台开销（需拔电）")
+    ap.add_argument("--calibrate-wall", nargs=2, metavar=("CHIPS1:WALL1", "CHIPS2:WALL2"),
+                    help="根据两组实测 (芯片和:墙插) 标定 platform_overhead_w 与 ac_efficiency，如 90:140 250:330")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--save", action="store_true", help="存到 /var/lib/jlpower/power-stats.jsonl")
     ap.add_argument("--live", action="store_true", help="逐行打印采样")
@@ -188,28 +237,50 @@ def main(argv=None) -> int:
         print("错误：采样间隔 (-i/--interval) 必须大于 0", file=sys.stderr)
         return 2
 
+    if args.calibrate_wall:
+        try:
+            pts = []
+            for spec in args.calibrate_wall:
+                c_s, w_s = spec.split(":", 1)
+                pts.append((float(c_s), float(w_s)))
+            oh, eff = calibrate_wall_power(pts[0][0], pts[0][1], pts[1][0], pts[1][1])
+        except Exception as exc:  # noqa: BLE001
+            print(f"✗ 墙插标定失败: {exc}", file=sys.stderr)
+            return 2
+        print("墙插两点标定结果：")
+        print(f"  点1: 芯片 {pts[0][0]:.1f} W → 墙插 {pts[0][1]:.1f} W")
+        print(f"  点2: 芯片 {pts[1][0]:.1f} W → 墙插 {pts[1][1]:.1f} W")
+        print(f"  → platform_overhead_w = {oh:.1f} W, ac_efficiency = {eff:.3f}")
+        if args.save:
+            _save_general_settings({
+                "platform_overhead_w": f"{oh:.1f}",
+                "ac_efficiency": f"{eff:.3f}",
+            })
+            print("  已写入 /etc/jlpower/jlpower.toml（已备份 .toml.bak）")
+        return 0
+
     if rapl_energy() is None:
         print("提示：读不到 RAPL（需要 root 或 udev 放权），本次不统计 CPU 功耗，"
               "其余项照常采集", file=sys.stderr)
-    # 平台开销：优先命令行，其次配置
+    # 平台开销与效率：优先命令行，其次配置
+    cfg_oh, cfg_eff = read_wall_power_params()
     if args.platform is None:
-        try:
-            import pathlib as _pl, sys as _s
-            _repo_lib = str(_pl.Path(__file__).resolve().parent.parent / "lib")
-            for _p in (_repo_lib, "/usr/lib/jlpower"):
-                if os.path.isdir(_p) and _p not in _s.path:
-                    _s.path.insert(0, _p)
-            from jlpower.core import load_config
-            args.platform = float(load_config("/etc/jlpower").get("general.platform_overhead_w", 10.0))
-        except Exception:  # noqa: BLE001
-            args.platform = 10.0
+        args.platform = cfg_oh
+    if args.efficiency is None:
+        args.efficiency = cfg_eff
 
     info = profile_info()
     print(f"档位 {info['profile']}  |  采样 {args.seconds}s（间隔 {args.interval}s）"
           f"  |  电池 {rd(f'{BAT}/status')} {rd(f'{BAT}/capacity')}%")
     show_progress = (not args.json) and (not args.live) and (not args.quiet) \
         and sys.stderr.isatty()
-    res = sample(args.seconds, args.interval, args.platform, progress=show_progress)
+    res = sample(
+        args.seconds,
+        args.interval,
+        args.platform,
+        ac_efficiency=args.efficiency,
+        progress=show_progress,
+    )
     rows = res["rows"]
     summ = summarize(rows)
 
@@ -257,18 +328,7 @@ def main(argv=None) -> int:
         print(f"  CPU+dGPU+iGPU: {(summ.get('cpu_w') or {}).get('avg',0) + (summ.get('dgpu_w') or {}).get('avg',0) + (summ.get('igpu_w') or {}).get('avg',0):.1f} W")
         print(f"  → 平台开销  : {overhead:.1f} W")
         if args.save:
-            import pathlib as _pl, re as _re, shutil as _sh
-            pth = _pl.Path("/etc/jlpower/jlpower.toml")
-            txt = pth.read_text(encoding="utf-8")
-            _sh.copy2(pth, pth.with_suffix(".toml.bak"))
-            if _re.search(r"(?m)^platform_overhead_w\b", txt):
-                txt = _re.sub(r"(?m)^platform_overhead_w.*$",
-                              f"platform_overhead_w = {overhead:.1f}", txt)
-            else:
-                txt = txt.replace("[general]", f"[general]\nplatform_overhead_w = {overhead:.1f}", 1)
-            tmp = pth.with_suffix(".toml.tmp")
-            tmp.write_text(txt, encoding="utf-8")
-            tmp.replace(pth)
+            _save_general_settings({"platform_overhead_w": f"{overhead:.1f}"})
             print("  已写入 /etc/jlpower/jlpower.toml（已备份 .toml.bak，之后插电估算会用它）")
         return 0
 

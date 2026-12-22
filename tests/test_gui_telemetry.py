@@ -419,6 +419,32 @@ class TestSensors(unittest.TestCase):
             snap_gone = collector.collect(now_mono=12.0, now_wall=12.0)
             self.assertEqual(snap_gone["pmtable"], {})
 
+    def test_wall_w_accounts_for_efficiency_overhead_and_charging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = _make_paths(Path(td), "D3cold")
+            paths.battery_status.write_text("Full\n", encoding="utf-8")
+            paths.battery_current.write_text("0\n", encoding="utf-8")
+            paths.battery_voltage.write_text("16724000\n", encoding="utf-8")
+            collector = TelemetryCollector(paths, mux="direct")
+
+            # 默认标定参数 (28.0 W / 0.842)：90 W 芯片 -> ~140.1 W；250 W 芯片 -> ~330.2 W
+            w_light = collector._compute_wall_w({"pkg_w": 45.0}, {"sleeping": False, "power_w": 45.0}, {"power_w": 0.0})
+            self.assertAlmostEqual(w_light, 140.14, delta=0.5)
+            w_heavy = collector._compute_wall_w({"pkg_w": 50.0}, {"sleeping": False, "power_w": 200.0}, {"power_w": 0.0})
+            self.assertAlmostEqual(w_heavy, 330.17, delta=0.5)
+
+            # 充电状态叠加电池充电功率 (2.0 A * 15.0 V = 30.0 W)
+            paths.battery_status.write_text("Charging\n", encoding="utf-8")
+            paths.battery_current.write_text("2000000\n", encoding="utf-8")
+            paths.battery_voltage.write_text("15000000\n", encoding="utf-8")
+            w_chg = collector._compute_wall_w({"pkg_w": 45.0}, {"sleeping": False, "power_w": 45.0}, {"power_w": 0.0})
+            self.assertAlmostEqual(w_chg, 175.77, delta=0.5)
+
+            # 放电状态直接采用电池实测直流功耗
+            paths.battery_status.write_text("Discharging\n", encoding="utf-8")
+            w_dis = collector._compute_wall_w({"pkg_w": 15.0}, {"sleeping": True}, {"power_w": 0.5})
+            self.assertEqual(w_dis, 30.0)
+
 
 class TestDashboardProfiles(unittest.TestCase):
     def test_repo_profiles_include_all_eight_and_tags(self) -> None:

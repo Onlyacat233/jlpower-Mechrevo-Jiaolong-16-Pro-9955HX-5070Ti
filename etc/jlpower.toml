@@ -19,8 +19,9 @@ run_dir   = "/run/jlpower"       # 当前运行时状态
 log_file  = "/var/log/jlpower/jlpower.log"
 poll_ms   = 3000
 
-# 电源/估算/历史参数
-# platform_overhead_w = 10.0   # 插电估算时的平台固定开销 (W)，可用 `sudo jlpower-powerstat --calibrate --save` 标定
+# 电源/估算/历史参数（经实测墙插 140W/330W 两点标定：含电池充电、直流平台底噪与适配器/VRM 转换效率）
+platform_overhead_w = 28.0   # 插电直流侧平台固定开销 (W)
+ac_efficiency       = 0.842  # 280W 适配器 + 主板 VRM 综合效率（可用 `sudo jlpower-powerstat --calibrate-wall 90:140 250:330 --save` 复标）
 
 # 插拔电自动切换（其余场景一律手动）
 auto_switch = true
