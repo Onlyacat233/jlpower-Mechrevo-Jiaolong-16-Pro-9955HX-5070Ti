@@ -4,7 +4,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /home/NekoMiao/SingleSession/jiaolong-power/tools/cooler-pwm-bridge/jlpower_cooler_bridge.py
+ExecStart=/usr/bin/python3 /opt/jiaolong-power/tools/cooler-pwm-bridge/jlpower_cooler_bridge.py
 Restart=always
 RestartSec=3
 

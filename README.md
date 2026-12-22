@@ -22,6 +22,7 @@
 | **dGPU 功耗、V/F 与休眠** | `nvidia-powerd` / `nvidia-smi -pl` + NVAPI V/F + `pciehp` 守卫 | 支持动态升压与解锁 VBIOS 下的 `-pl` 直调上限、分段/逐点 V/F 曲线（`jlpower-vf`）、混合模式下 `D3cold` 守卫（严禁在休眠态轮询 NVML） |
 | **MUX 独显直连 / 混合切换** | `efivarfs`（`OemMagicVariable`） | 仅写入两份实机快照之间的已知差异字节，写前备份、写后读回校验，确认后重启生效 |
 | **监控、托盘与桌面面板** | `jlpower-top` / `jlpower-powerstat` / `jlpower-gui` / KDE 托盘 | 终端实时看板、两点墙插功率估算与标定、PySide6 图形控制面板（含 Afterburner 风格 V/F 编辑器）、UPower `PowerProfiles` D-Bus 桥接与 KWin 快捷键 |
+| **dGPU 功耗墙解锁（140→200 W）** | `nvidia-vbios-vix-editor` + `vix-loader` | 支持内存级 GSP VBIOS 注入解锁 200 W 与运行时 `-pl`（无需刷物理闪存，详见 [docs/11-RTX5070Ti功耗解锁指南.md](docs/11-RTX5070Ti功耗解锁指南.md)） |
 | **外置散热器生态（可选）** | [`tools/pressurized-cooler`](tools/pressurized-cooler/) · [`tools/cooler-pwm-bridge`](tools/cooler-pwm-bridge/) · [`embedded`](embedded/) | 3D 打印下压压风风道/可调支架、外置 240 水冷 ESP32-S3/Arduino PWM 桥接，按当前电源档位联动泵/扇转速 |
 
 ---
@@ -183,6 +184,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 | [docs/07-交接文档.md](docs/07-交接文档.md) | 调试历程与各阶段变更记录 |
 | [docs/08-外置240水冷装机实操手册.md](docs/08-外置240水冷装机实操手册.md) | 外置 240 水冷改装与注液排气说明 |
 | [docs/09-控制面板设计方案.md](docs/09-控制面板设计方案.md) | `jlpower-gui` 界面与架构设计 |
+| [docs/11-RTX5070Ti功耗解锁指南.md](docs/11-RTX5070Ti功耗解锁指南.md) | RTX 5070 Ti 内存级 VBIOS 140 W → 200 W 解锁与回退流程 |
 
 ---
 

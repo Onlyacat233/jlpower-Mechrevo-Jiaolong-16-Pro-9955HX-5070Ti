@@ -6,7 +6,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IDF_PATH="${IDF_PATH:-/home/NekoMiao/SDK/espressif/v6.1.1/esp-idf}"
+IDF_PATH="${IDF_PATH:-$HOME/esp/v6.1.1/esp-idf}"
 cd "${PROJECT_DIR}"
 
 WORK="$(mktemp -d)"

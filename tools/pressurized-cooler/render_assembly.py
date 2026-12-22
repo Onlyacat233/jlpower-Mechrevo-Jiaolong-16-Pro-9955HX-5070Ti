@@ -482,11 +482,9 @@ def main() -> None:
     tag(pad + 12, 524, "120° 侧立模式：12032 贴背总厚仅 ~64mm，重心稳踩落地底座 14+15", (186, 230, 253))
     tag(pad * 2 + 820 + 12, 524, "实装特写：60×32出风口直插弯头 + 3颗M4锁孔，完全避开右翼C槽", (254, 205, 211))
 
-    out_art = Path("/home/NekoMiao/.gemini/antigravity/brain/0523c005-e3f1-40de-adae-6a7673cbf217/assembled_render_v3.png")
+    out_art = here / "assembled_render_v3.png"
     sheet.save(out_art, quality=95)
-    sheet.save(here / "assembled_render_v3.png", quality=95)
     print(f"Saved render -> {out_art}")
-    print(f"Saved render -> {here / 'assembled_render_v3.png'}")
 
 
 if __name__ == "__main__":

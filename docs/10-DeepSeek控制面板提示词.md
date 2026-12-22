@@ -7,7 +7,7 @@
 ## 一、全局约束与接口契约（第 1 轮必发）
 
 ```text
-你正在为仓库 `/home/NekoMiao/SingleSession/jiaolong-power` 开发图形化控制面板 `jlpower-gui`（技术栈：Python 3 + PySide6 + PyQtGraph）。
+你正在为仓库 `<repo-root>` 开发图形化控制面板 `jlpower-gui`（技术栈：Python 3 + PySide6 + PyQtGraph）。
 
 【开始写代码前，先只读阅读以下文件】
 1. `AGENTS.md`（硬件不变量与测试约束）

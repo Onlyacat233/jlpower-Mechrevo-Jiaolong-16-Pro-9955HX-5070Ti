@@ -40,16 +40,16 @@
 
 ```bash
 # 1. 不插单片机干跑测试（同时预览压风与水冷目标占空比）
-python3 /home/NekoMiao/SingleSession/jiaolong-power/tools/cooler-pwm-bridge/jlpower_cooler_bridge.py --dry-run --once
+python3 tools/cooler-pwm-bridge/jlpower_cooler_bridge.py --dry-run --once
 
 # 2. 自动发现所有在线 USB-CDC 串口节点（单节点或压风+水冷双节点）
-python3 /home/NekoMiao/SingleSession/jiaolong-power/tools/cooler-pwm-bridge/jlpower_cooler_bridge.py
+python3 tools/cooler-pwm-bridge/jlpower_cooler_bridge.py
 
 # 3. 手动指定串口 + Wi-Fi UDP 节点
-python3 /home/NekoMiao/SingleSession/jiaolong-power/tools/cooler-pwm-bridge/jlpower_cooler_bridge.py -p /dev/ttyACM0 --udp 192.168.1.50:9000
+python3 tools/cooler-pwm-bridge/jlpower_cooler_bridge.py -p /dev/ttyACM0 --udp 192.168.1.50:9000
 
 # 4. 兼容旧版单路 ASCII 固件
-python3 /home/NekoMiao/SingleSession/jiaolong-power/tools/cooler-pwm-bridge/jlpower_cooler_bridge.py --protocol ascii
+python3 tools/cooler-pwm-bridge/jlpower_cooler_bridge.py --protocol ascii
 ```
 
 ### 协同与保护策略

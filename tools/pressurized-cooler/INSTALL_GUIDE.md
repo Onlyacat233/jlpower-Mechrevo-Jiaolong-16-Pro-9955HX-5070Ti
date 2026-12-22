@@ -122,10 +122,10 @@ ESP32-S3 GPIO5 ───[1kΩ]─▶ S8050(B)     (S8050 E 接地, C 接 CH1 右
 
 ```bash
 # 1. 干跑预览目标占空比
-python3 /home/NekoMiao/SingleSession/jiaolong-power/tools/cooler-pwm-bridge/jlpower_cooler_bridge.py --dry-run --once
+python3 ../cooler-pwm-bridge/jlpower_cooler_bridge.py --dry-run --once
 
 # 2. 自动发现串口节点并随 jlpower 档位/温度自动调速
-python3 /home/NekoMiao/SingleSession/jiaolong-power/tools/cooler-pwm-bridge/jlpower_cooler_bridge.py -v
+python3 ../cooler-pwm-bridge/jlpower_cooler_bridge.py -v
 ```
 
 ---

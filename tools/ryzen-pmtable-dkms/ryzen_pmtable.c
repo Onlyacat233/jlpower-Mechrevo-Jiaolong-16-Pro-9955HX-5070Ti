@@ -893,6 +893,6 @@ module_init(ryzen_pmtable_init);
 module_exit(ryzen_pmtable_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("NekoMiao");
+MODULE_AUTHOR("jiaolong-power contributors");
 MODULE_DESCRIPTION("Read-only AMD Zen 5 Fire Range PM Table hwmon/sysfs driver");
 MODULE_VERSION(DRV_VERSION);
