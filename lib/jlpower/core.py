@@ -230,8 +230,77 @@ def hardware_check(cfg: "Config") -> tuple[bool, str]:
 
 
 # ----------------------------------------------------------------- helpers ---
+DEFAULT_PLATFORM_OVERHEAD_W = 28.0
+DEFAULT_AC_EFFICIENCY = 0.842
+
+
 def clamp(v: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, v))
+
+
+def clamp_ac_efficiency(value: float) -> float:
+    """将插电供电链（适配器 + VRM）转换效率限制在物理合理区间 [0.50, 1.00]。"""
+    return max(0.50, min(1.00, float(value)))
+
+
+def read_wall_power_params(
+    etc_dir: Path | str | None = None,
+    *,
+    toml_path: Path | str | None = None,
+) -> tuple[float, float]:
+    """从 jlpower.toml 读取 ``(platform_overhead_w, ac_efficiency)``。"""
+    overhead = DEFAULT_PLATFORM_OVERHEAD_W
+    eff = DEFAULT_AC_EFFICIENCY
+    path = Path(toml_path) if toml_path is not None else Path(etc_dir or ETC_DIR) / "jlpower.toml"
+    try:
+        cfg = _read_toml(path)
+    except (OSError, tomllib.TOMLDecodeError, ValueError):
+        return overhead, eff
+    gen = cfg.get("general")
+    if not isinstance(gen, dict):
+        return overhead, eff
+    raw_oh = gen.get("platform_overhead_w")
+    if isinstance(raw_oh, (int, float)) and not isinstance(raw_oh, bool):
+        overhead = float(raw_oh)
+    raw_eff = gen.get("ac_efficiency")
+    if isinstance(raw_eff, (int, float)) and not isinstance(raw_eff, bool) and float(raw_eff) > 0:
+        eff = clamp_ac_efficiency(float(raw_eff))
+    return overhead, eff
+
+
+def estimate_ac_wall_w(
+    chips_w: float,
+    *,
+    charge_w: float = 0.0,
+    overhead_w: float = DEFAULT_PLATFORM_OVERHEAD_W,
+    ac_efficiency: float = DEFAULT_AC_EFFICIENCY,
+) -> float:
+    """插电墙插总功耗估算 (W)。
+
+    模型：``wall = (chips_w + charge_w + overhead_w) / ac_efficiency``，
+    其中 ``chips_w = CPU_pkg + dGPU + iGPU``，``charge_w`` 为电池充电净功率，
+    ``overhead_w`` 为主板/风扇/内存/NVMe/屏幕直流固定开销，
+    ``ac_efficiency`` 为 280W 适配器 × 主板 VRM 综合效率。
+    """
+    eff = clamp_ac_efficiency(ac_efficiency)
+    dc_total = max(0.0, float(chips_w)) + max(0.0, float(charge_w)) + float(overhead_w)
+    return round(max(0.0, dc_total / eff), 2)
+
+
+def calibrate_wall_power(
+    chips1_w: float,
+    wall1_w: float,
+    chips2_w: float,
+    wall2_w: float,
+) -> tuple[float, float]:
+    """根据两组实测 ``(芯片总功耗, 墙插功耗)`` 反算 ``(platform_overhead_w, ac_efficiency)``。"""
+    dc1, ac1 = float(chips1_w), float(wall1_w)
+    dc2, ac2 = float(chips2_w), float(wall2_w)
+    if abs(ac2 - ac1) < 5.0 or abs(dc2 - dc1) < 5.0:
+        raise ValueError("两组标定点的功耗差太小（需至少相差 5 W）")
+    eff = clamp_ac_efficiency((dc2 - dc1) / (ac2 - ac1))
+    overhead = round(ac1 * eff - dc1, 2)
+    return overhead, round(eff, 3)
 
 
 def parse_hex_response(text: str) -> int | None:

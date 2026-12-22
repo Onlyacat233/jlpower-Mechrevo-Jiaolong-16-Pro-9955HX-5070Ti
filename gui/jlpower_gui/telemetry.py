@@ -18,6 +18,7 @@ import ctypes
 import math
 import os
 import re
+import sys
 import time
 import tomllib
 from dataclasses import dataclass
@@ -26,9 +27,19 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
+_REPO_LIB = Path(__file__).resolve().parents[2] / "lib"
+if _REPO_LIB.is_dir() and str(_REPO_LIB) not in sys.path:
+    sys.path.insert(0, str(_REPO_LIB))
+
+from jlpower.core import (  # noqa: E402
+    DEFAULT_AC_EFFICIENCY,
+    DEFAULT_PLATFORM_OVERHEAD_W,
+    estimate_ac_wall_w,
+    read_wall_power_params,
+)
+
 # ---------------------------------------------------------------- 常量 ----
 RAPL_DEFAULT_RANGE_UJ = 65532610987
-DEFAULT_PLATFORM_OVERHEAD_W = 10.0
 HUD_MAX_AGE_S = 15.0
 NVME_REFRESH_S = 5.0
 NVML_IDLE_POWER_W = 15.0
@@ -339,6 +350,7 @@ class TelemetryCollector:
         self._nvme_time = -1e18
         self._mux_cache: str | None = None
         self._overhead: float | None = None
+        self._wall_params: tuple[float, float] | None = None
 
     def close(self) -> None:
         """释放 NVML 句柄（线程退出时调用）。"""
@@ -703,34 +715,34 @@ class TelemetryCollector:
             }
 
     # ---------------------------------------------------------- 整机估算 ----
-    def _platform_overhead_w(self) -> float:
+    def _wall_power_params(self) -> tuple[float, float]:
+        if self._wall_params is not None:
+            return self._wall_params
+        overhead, eff = read_wall_power_params(toml_path=self.paths.jlpower_toml)
         if self._overhead is not None:
-            return self._overhead
-        value = DEFAULT_PLATFORM_OVERHEAD_W
-        try:
-            with open(self.paths.jlpower_toml, "rb") as fh:
-                cfg = tomllib.load(fh)
-            raw = (cfg.get("general") or {}).get("platform_overhead_w")
-            number = _finite_number(raw)
-            if number is not None:
-                value = number
-        except (OSError, tomllib.TOMLDecodeError, ValueError, TypeError):
-            pass
-        self._overhead = value
-        return value
+            overhead = self._overhead
+        self._wall_params = (overhead, eff)
+        return self._wall_params
 
-    def _battery_discharge_w(self) -> float | None:
+    def _platform_overhead_w(self) -> float:
+        return self._wall_power_params()[0]
+
+    def _battery_power_w(self) -> tuple[str | None, float | None]:
         try:
             status = _read_text(self.paths.battery_status)
-            if status != "Discharging":
-                return None
+            if status not in ("Discharging", "Charging"):
+                return status, None
             current = _read_float(self.paths.battery_current)
             voltage = _read_float(self.paths.battery_voltage)
             if current is None or voltage is None:
-                return None
-            return round(abs(current) / 1e6 * voltage / 1e6, 2)
+                return status, None
+            return status, round(abs(current) / 1e6 * voltage / 1e6, 2)
         except (OSError, ValueError):
-            return None
+            return None, None
+
+    def _battery_discharge_w(self) -> float | None:
+        status, watts = self._battery_power_w()
+        return watts if status == "Discharging" else None
 
     def _compute_wall_w(
         self,
@@ -738,9 +750,9 @@ class TelemetryCollector:
         dgpu: dict[str, Any],
         igpu: dict[str, Any],
     ) -> float | None:
-        battery_w = self._battery_discharge_w()
-        if battery_w is not None:
-            return battery_w
+        bat_status, bat_w = self._battery_power_w()
+        if bat_status == "Discharging" and bat_w is not None:
+            return bat_w
         pkg_w = _finite_number(cpu.get("pkg_w"))
         if pkg_w is None:
             return None
@@ -750,7 +762,14 @@ class TelemetryCollector:
             if value is not None:
                 dgpu_w = value
         igpu_w = _finite_number(igpu.get("power_w")) or 0.0
-        return round(pkg_w + dgpu_w + igpu_w + self._platform_overhead_w(), 2)
+        charge_w = bat_w if (bat_status == "Charging" and bat_w is not None) else 0.0
+        overhead_w, ac_efficiency = self._wall_power_params()
+        return estimate_ac_wall_w(
+            pkg_w + dgpu_w + igpu_w,
+            charge_w=charge_w,
+            overhead_w=overhead_w,
+            ac_efficiency=ac_efficiency,
+        )
 
     # ---------------------------------------------------------- 入口 ----
     def collect(

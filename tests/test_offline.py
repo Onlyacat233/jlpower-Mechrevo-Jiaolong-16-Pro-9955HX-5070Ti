@@ -1851,6 +1851,35 @@ class TestOpenRevoFeatures(unittest.TestCase):
             self.assertEqual((rsp, out0), (1, 0x1ed80000))
             m_full.assert_called_once_with(0x04, 1, 1)
 
+    def test_wall_power_estimator_and_two_point_calibration(self) -> None:
+        from jlpower.core import (
+            calibrate_wall_power,
+            estimate_ac_wall_w,
+            read_wall_power_params,
+        )
+
+        # 基于墙插 140W(芯片90W) 与 330W(芯片250W) 两点标定
+        oh, eff = calibrate_wall_power(90.0, 140.0, 250.0, 330.0)
+        self.assertAlmostEqual(eff, 0.842, places=3)
+        self.assertAlmostEqual(oh, 27.88, places=1)
+        self.assertAlmostEqual(
+            estimate_ac_wall_w(90.0, overhead_w=oh, ac_efficiency=eff), 140.0, delta=0.2
+        )
+        self.assertAlmostEqual(
+            estimate_ac_wall_w(250.0, overhead_w=oh, ac_efficiency=eff), 330.0, delta=0.3
+        )
+        # 电池充电功耗应一并计入墙插功耗并折算效率
+        self.assertGreater(
+            estimate_ac_wall_w(90.0, charge_w=30.0, overhead_w=28.0, ac_efficiency=0.842),
+            estimate_ac_wall_w(90.0, charge_w=0.0, overhead_w=28.0, ac_efficiency=0.842) + 33.0,
+        )
+        # 效率边界保护与配置读取
+        self.assertEqual(estimate_ac_wall_w(100.0, overhead_w=0.0, ac_efficiency=0.1), 200.0)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "jlpower.toml"
+            p.write_text("[general]\nplatform_overhead_w = 24.5\nac_efficiency = 0.86\n", encoding="utf-8")
+            self.assertEqual(read_wall_power_params(toml_path=p), (24.5, 0.86))
+
 
 if __name__ == "__main__":
     unittest.main()
