@@ -118,11 +118,30 @@ class Engine:
         core_max = prof.get("dgpu_core_max")
         mem_max = prof.get("dgpu_mem_max")
         mem_min = prof.get("dgpu_mem_min")
+        power_limit_w = prof.get("dgpu_power_limit")
         vf_cfg = prof.get("dgpu_vf")
         use_vf_curve = isinstance(vf_cfg, dict) and bool(vf_cfg)
         hybrid_gpu_allowed = (current != "hybrid") or (
             bool(prof.get("dgpu_lock_in_hybrid")) and ac_on is not False
         )
+        if power_limit_w is not None and int(power_limit_w) > 0:
+            if not hybrid_gpu_allowed:
+                steps.append(Step(f"GPU.功耗墙={int(power_limit_w)}W", True,
+                                  "混合模式下交由 RTD3/D3cold 休眠，跳过 -pl", skipped=True))
+            else:
+                def _do_pl() -> Step:
+                    st = self.gpu.set_power_limit(int(power_limit_w))
+                    if st.ok and not st.skipped:
+                        self.state.pl_modified = True
+                    return st
+                do(f"GPU.功耗墙={int(power_limit_w)}W", _do_pl)
+        elif self.state.pl_modified and hybrid_gpu_allowed:
+            def _reset_pl() -> Step:
+                st = self.gpu.set_power_limit(None)
+                if st.ok and not st.skipped:
+                    self.state.pl_modified = False
+                return st
+            do("GPU.恢复默认功耗墙", _reset_pl)
 
         # 显存偏移前置且与逐点曲线模式下 NVML 核心偏置互斥归零，避免互相覆盖或叠加
         nvml_core_off = 0 if use_vf_curve else core_off
@@ -281,6 +300,11 @@ class Engine:
             self.cpu.apply_curve_shaper(None),
             self.gpu.set_powerd(False),
             self.gpu.set_ctgp(0),
+            *(
+                [self.gpu.set_power_limit(None)]
+                if (self.state.pl_modified and not skip_unlock)
+                else []
+            ),
             self.gpu.set_clock_offsets(0, 0),
             vf_reset_step,
             (Step("GPU.解除锁频", True, "混合模式独显休眠中，跳过 nvidia-smi", skipped=True)
@@ -294,6 +318,8 @@ class Engine:
         ]
         if not skip_unlock and vf_reset_step.ok and not vf_reset_step.skipped:
             self.state.vf_modified = False
+        if not skip_unlock:
+            self.state.pl_modified = False
         ok = all(s.ok or s.skipped for s in steps)
         on_ac = self.cfg.get("general.on_ac", "office")
         refresh_hz = (self.cfg.profiles.get(on_ac) or {}).get("refresh_hz", 240)

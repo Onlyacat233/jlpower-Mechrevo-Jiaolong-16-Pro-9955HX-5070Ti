@@ -1066,10 +1066,11 @@ class CpuBackend:
 
 # ============================================================== GPU ==========
 class GpuBackend:
-    """dGPU：Dynamic Boost(nvidia-powerd) 与 cTGP 偏移。
+    """dGPU：Dynamic Boost(nvidia-powerd)、cTGP 偏移与功耗上限 (-pl)。
 
-    Blackwell 移动端 nvidia-smi -pl 被固件拒绝，TGP 的真实旋钮在 EC；
+    原厂 VBIOS 下 `nvidia-smi -pl` 被固件拒绝，TGP 旋钮在 EC；
     优先用 uniwill-laptop 暴露的 ctgp_offset，没有则直接写 EC 0x0744。
+    若 VBIOS 已启用 runtime_power_limit_unlock，可在关闭 nvidia-powerd 时通过 `-pl` 直调 TGP。
     """
 
     CTGP_EC_REG = 0x0744  # uniwill-laptop 驱动 init 时写入的 CTGP offset
@@ -1186,6 +1187,46 @@ class GpuBackend:
             step.name = f"GPU.ctgp={offset}(EC)"
             return step
         return Step(f"GPU.ctgp={offset}", False, "既没有 ctgp_offset 也无法访问 EC")
+
+    @staticmethod
+    def set_power_limit(watts: int | None) -> Step:
+        """通过 nvidia-smi -pl 设置或恢复 dGPU 功耗墙（需解锁 VBIOS 运行时功耗限制）。"""
+        label = f"GPU.功耗墙={int(watts)}W" if watts and int(watts) > 0 else "GPU.恢复默认功耗墙"
+        ps = GpuBackend.power_state()
+        if ps in ("D3hot", "D3cold"):
+            return Step(label, True, f"独显 {ps}，跳过 nvidia-smi -pl", skipped=True)
+        exe = shutil.which("nvidia-smi")
+        if not exe:
+            return Step(label, True, "无 nvidia-smi，跳过", skipped=True)
+        try:
+            qr = subprocess.run(
+                [exe, "--query-gpu=power.min_limit,power.max_limit,power.default_limit",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if qr.returncode != 0 or not (qr.stdout or "").strip():
+                err = (qr.stderr or qr.stdout or f"exit {qr.returncode}").strip()[:200]
+                return Step(label, False, f"查询功耗范围失败: {err}")
+            vals: list[float] = []
+            for part in qr.stdout.strip().splitlines()[0].split(","):
+                m = re.match(r"-?[\d.]+", part.strip())
+                if m:
+                    vals.append(float(m.group()))
+            if len(vals) < 3:
+                return Step(label, False, f"解析功耗范围失败: {qr.stdout.strip()[:120]}")
+            min_w, max_w, def_w = vals[0], vals[1], vals[2]
+            req = int(round(def_w)) if not watts or int(watts) <= 0 else int(watts)
+            target = int(clamp(req, int(round(min_w)), int(round(max_w))))
+            wr = subprocess.run([exe, "-pl", str(target)], capture_output=True, text=True, timeout=10)
+            if wr.returncode != 0:
+                msg = (wr.stderr or wr.stdout or f"exit {wr.returncode}").strip()
+                if "not supported" in msg.lower():
+                    return Step(label, True, "固件未解锁运行时 -pl，跳过", skipped=True)
+                return Step(label, False, msg[:240])
+            note = "（已夹紧）" if target != req else ""
+            return Step(label, True, f"{target} W{note}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return Step(label, False, str(exc))
 
     @staticmethod
     def _nvml_call(fn) -> tuple[Any, str | None]:
