@@ -76,6 +76,7 @@ STR_ARG_METHODS: frozenset[str] = frozenset(
         "SetKbd",
         "SetAuxSwitch",
         "SetCurveShaper",
+        "SetEcUnlock",
     }
 )
 INT_ARG_METHODS: frozenset[str] = frozenset({"SetBatteryLimit"})
@@ -593,3 +594,6 @@ class DbusBridge(QObject):
 
     def set_curve_shaper(self, spec: str, callback=None, err_callback=None) -> int:
         return self.call_async("SetCurveShaper", str(spec), callback, err_callback)
+
+    def set_ec_unlock(self, spec: str, callback=None, err_callback=None) -> int:
+        return self.call_async("SetEcUnlock", str(spec), callback, err_callback)

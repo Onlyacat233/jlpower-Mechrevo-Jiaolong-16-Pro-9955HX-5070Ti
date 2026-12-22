@@ -64,6 +64,7 @@ class TelemetryPaths:
     cpu_freq: Path = Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
     hud_mode: Path = Path("/run/jlpower/hud_mode.txt")
     hud_fan: Path = Path("/run/jlpower/hud_fan.txt")
+    hud_power: Path = Path("/run/jlpower/hud_power.txt")
     power_state: Path = DGPU_POWER_STATE_PATH
     nvme_root: Path = Path("/sys/class/nvme")
     battery_status: Path = Path("/sys/class/power_supply/BAT0/status")
@@ -630,6 +631,8 @@ class TelemetryCollector:
             mtime = path.stat().st_mtime
         except OSError:
             return False
+        if now_wall is None:
+            now_wall = time.time()
         return abs(now_wall - mtime) <= self._hud_max_age
 
     def _collect_hud(self, now_wall: float) -> tuple[str | None, dict[str, int | None]]:
@@ -665,6 +668,30 @@ class TelemetryCollector:
                     if value is not None:
                         fans["gpu_rpm"] = int(round(value))
         return ec_mode, fans
+
+    def _collect_hud_power(self, now_wall: float) -> dict[str, Any] | None:
+        if not self._file_fresh(self.paths.hud_power, now_wall):
+            return None
+        text = _read_text(self.paths.hud_power) or ""
+        if not text:
+            return None
+        out: dict[str, float | int] = {}
+        for tok in text.split():
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            try:
+                out[k] = int(v) if k in ("DC_IN", "SYS") else float(v)
+            except ValueError:
+                pass
+        if "DC_IN" not in out:
+            return None
+        return {
+            "dc_in_w": out["DC_IN"],
+            "sys_w": out.get("SYS"),
+            "adapter_v": out.get("V"),
+            "adapter_a": out.get("A"),
+        }
 
     # ---------------------------------------------------------- NVMe ----
     def _collect_nvme(self, now_mono: float) -> list[dict[str, Any]]:
@@ -824,6 +851,7 @@ class TelemetryCollector:
             "nvme": nvme,
             "fans": fans,
             "ec_mode": ec_mode,
+            "ec_power": self._collect_hud_power(now_wall),
             "wall_w": wall_w,
             "pmtable": pmtable,
         }

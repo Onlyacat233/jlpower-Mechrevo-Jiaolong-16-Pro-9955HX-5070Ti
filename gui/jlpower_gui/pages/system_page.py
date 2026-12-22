@@ -125,6 +125,11 @@ class SystemPage(QWidget):
             name: None for name, _label, _tip in AUX_SWITCHES
         }
 
+        # EC 工程解锁
+        self._ecu_busy = False
+        self._ecu_smu = False
+        self._ecu_gpb2 = False
+
         # MUX
         self._mux_current: str | None = None
         self._mux_intent: str | None = None
@@ -206,8 +211,9 @@ class SystemPage(QWidget):
         grid.addWidget(self._build_kbd_card(content), 0, 1)
         grid.addWidget(self._build_aux_card(content), 1, 0)
         grid.addWidget(self._build_mux_card(content), 1, 1)
-        grid.addWidget(self._build_selfcheck_card(content), 2, 0, 1, 2)
-        grid.addWidget(self._build_watcher_card(content), 3, 0, 1, 2)
+        grid.addWidget(self._build_ec_unlock_card(content), 2, 0, 1, 2)
+        grid.addWidget(self._build_selfcheck_card(content), 3, 0, 1, 2)
+        grid.addWidget(self._build_watcher_card(content), 4, 0, 1, 2)
         layout.addLayout(grid)
         layout.addStretch(1)
 
@@ -374,6 +380,78 @@ class SystemPage(QWidget):
         layout.addStretch(1)
         return card
 
+    def _build_ec_unlock_card(self, parent: QWidget) -> QFrame:
+        card, layout = self._card(parent)
+        head = QHBoxLayout()
+        head.addWidget(self._card_title("EC 工程解锁与 DC-IN 功率计", card))
+        head.addStretch(1)
+        tag = QLabel("SetEcUnlock", card)
+        tag.setObjectName("SectionHint")
+        head.addWidget(tag)
+        layout.addLayout(head)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        self.ecu_badge = StatusBadge("原厂接管", "muted", card)
+        self.ecu_detail = QLabel("等待守护进程状态…", card)
+        self.ecu_detail.setObjectName("SectionHint")
+        self.ecu_detail.setWordWrap(True)
+        status_row.addWidget(self.ecu_badge, 0, Qt.AlignmentFlag.AlignTop)
+        status_row.addWidget(self.ecu_detail, 1)
+        layout.addLayout(status_row)
+
+        self.ecu_smu_box = QCheckBox(
+            "解除 EC 温度/功耗限制 (0x09EE bit5：屏蔽 85℃ 墙与 -5W 步降，保留物理性能键)",
+            card,
+        )
+        self.ecu_smu_box.setEnabled(False)
+        self.ecu_smu_box.toggled.connect(self._on_ec_unlock_toggled)
+        layout.addWidget(self.ecu_smu_box)
+
+        self.ecu_gpb2_box = QCheckBox(
+            "屏蔽 EC GPB2 引脚 (0x09EE bit0，注意 280W 电源余量；硬件 ACPROCHOT 仍兜底)",
+            card,
+        )
+        self.ecu_gpb2_box.setEnabled(False)
+        self.ecu_gpb2_box.toggled.connect(self._on_ec_unlock_toggled)
+        layout.addWidget(self.ecu_gpb2_box)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(QLabel("GPU cTGP 偏置(W):", card))
+        self.ecu_ctgp_spin = QSpinBox(card)
+        self.ecu_ctgp_spin.setRange(0, 100)
+        self.ecu_ctgp_spin.setEnabled(False)
+        row.addWidget(self.ecu_ctgp_spin)
+        row.addWidget(QLabel("DB 偏置(W):", card))
+        self.ecu_db_spin = QSpinBox(card)
+        self.ecu_db_spin.setRange(0, 50)
+        self.ecu_db_spin.setEnabled(False)
+        row.addWidget(self.ecu_db_spin)
+        self.ecu_gpu_btn = QPushButton("应用 GPU 偏置", card)
+        self.ecu_gpu_btn.setObjectName("SmallButton")
+        self.ecu_gpu_btn.setEnabled(False)
+        self.ecu_gpu_btn.clicked.connect(self._on_ec_gpu_apply)
+        row.addWidget(self.ecu_gpu_btn)
+        row.addStretch(1)
+        self.ecu_off_btn = QPushButton("恢复原厂 (off)", card)
+        self.ecu_off_btn.setObjectName("SmallButton")
+        self.ecu_off_btn.setEnabled(False)
+        self.ecu_off_btn.clicked.connect(self._on_ec_unlock_off)
+        row.addWidget(self.ecu_off_btn)
+        self.ecu_refresh_btn = QPushButton("刷新", card)
+        self.ecu_refresh_btn.setObjectName("SmallButton")
+        self.ecu_refresh_btn.setEnabled(False)
+        self.ecu_refresh_btn.clicked.connect(self._on_ec_unlock_refresh)
+        row.addWidget(self.ecu_refresh_btn)
+        layout.addLayout(row)
+
+        self.ecu_msg = QLabel("", card)
+        self.ecu_msg.setObjectName("InlineStatus")
+        self.ecu_msg.setWordWrap(True)
+        layout.addWidget(self.ecu_msg)
+        return card
+
     def _build_mux_card(self, parent: QWidget) -> QFrame:
         card, layout = self._card(parent)
         head = QHBoxLayout()
@@ -429,6 +507,78 @@ class SystemPage(QWidget):
         self.mux_msg.setWordWrap(True)
         layout.addWidget(self.mux_msg)
         layout.addStretch(1)
+        return card
+
+    def _build_ec_unlock_card(self, parent: QWidget) -> QFrame:
+        card, layout = self._card(parent)
+        head = QHBoxLayout()
+        head.addWidget(self._card_title("EC 工程解锁与 DC-IN 功率计", card))
+        head.addStretch(1)
+        tag = QLabel("SetEcUnlock", card)
+        tag.setObjectName("SectionHint")
+        head.addWidget(tag)
+        layout.addLayout(head)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        self.ecu_badge = StatusBadge("原厂接管", "muted", card)
+        self.ecu_detail = QLabel("等待守护进程状态…", card)
+        self.ecu_detail.setObjectName("SectionHint")
+        self.ecu_detail.setWordWrap(True)
+        status_row.addWidget(self.ecu_badge, 0, Qt.AlignmentFlag.AlignTop)
+        status_row.addWidget(self.ecu_detail, 1)
+        layout.addLayout(status_row)
+
+        self.ecu_smu_box = QCheckBox(
+            "解除 EC 温度/功耗限制 (0x09EE bit5：屏蔽 85℃ 墙与 -5W 步降，保留物理性能键)",
+            card,
+        )
+        self.ecu_smu_box.setEnabled(False)
+        self.ecu_smu_box.toggled.connect(self._on_ec_unlock_toggled)
+        layout.addWidget(self.ecu_smu_box)
+
+        self.ecu_gpb2_box = QCheckBox(
+            "屏蔽 EC GPB2 引脚 (0x09EE bit0，注意 280W 电源余量；硬件 ACPROCHOT 仍兜底)",
+            card,
+        )
+        self.ecu_gpb2_box.setEnabled(False)
+        self.ecu_gpb2_box.toggled.connect(self._on_ec_unlock_toggled)
+        layout.addWidget(self.ecu_gpb2_box)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(QLabel("GPU cTGP 偏置(W):", card))
+        self.ecu_ctgp_spin = QSpinBox(card)
+        self.ecu_ctgp_spin.setRange(0, 100)
+        self.ecu_ctgp_spin.setEnabled(False)
+        row.addWidget(self.ecu_ctgp_spin)
+        row.addWidget(QLabel("DB 偏置(W):", card))
+        self.ecu_db_spin = QSpinBox(card)
+        self.ecu_db_spin.setRange(0, 50)
+        self.ecu_db_spin.setEnabled(False)
+        row.addWidget(self.ecu_db_spin)
+        self.ecu_gpu_btn = QPushButton("应用 GPU 偏置", card)
+        self.ecu_gpu_btn.setObjectName("SmallButton")
+        self.ecu_gpu_btn.setEnabled(False)
+        self.ecu_gpu_btn.clicked.connect(self._on_ec_gpu_apply)
+        row.addWidget(self.ecu_gpu_btn)
+        row.addStretch(1)
+        self.ecu_off_btn = QPushButton("恢复原厂 (off)", card)
+        self.ecu_off_btn.setObjectName("SmallButton")
+        self.ecu_off_btn.setEnabled(False)
+        self.ecu_off_btn.clicked.connect(self._on_ec_unlock_off)
+        row.addWidget(self.ecu_off_btn)
+        self.ecu_refresh_btn = QPushButton("刷新", card)
+        self.ecu_refresh_btn.setObjectName("SmallButton")
+        self.ecu_refresh_btn.setEnabled(False)
+        self.ecu_refresh_btn.clicked.connect(self._on_ec_unlock_refresh)
+        row.addWidget(self.ecu_refresh_btn)
+        layout.addLayout(row)
+
+        self.ecu_msg = QLabel("", card)
+        self.ecu_msg.setObjectName("InlineStatus")
+        self.ecu_msg.setWordWrap(True)
+        layout.addWidget(self.ecu_msg)
         return card
 
     def _build_selfcheck_card(self, parent: QWidget) -> QFrame:
@@ -556,6 +706,16 @@ class SystemPage(QWidget):
         for button in (self.mux_direct_btn, self.mux_hybrid_btn, self.mux_restore_btn):
             button.setEnabled(online and not self._mux_busy)
         self.mux_refresh_btn.setEnabled(online and not self._mux_busy)
+        for w in (
+            self.ecu_smu_box,
+            self.ecu_gpb2_box,
+            self.ecu_ctgp_spin,
+            self.ecu_db_spin,
+            self.ecu_gpu_btn,
+            self.ecu_off_btn,
+            self.ecu_refresh_btn,
+        ):
+            w.setEnabled(online and not self._ecu_busy)
         self.watcher_save_btn.setEnabled(online and not self._saving_watcher)
         for widget in (
             self.kbd_brightness_slider,
@@ -599,6 +759,7 @@ class SystemPage(QWidget):
         self._update_kbd_status(status)
         self._update_aux_status(status)
         self._update_mux_status(status)
+        self._update_ec_unlock_status(status)
 
     # ---------------------------------------------------------- 电池 ----
     def _refresh_charge_types(self) -> None:
@@ -921,6 +1082,94 @@ class SystemPage(QWidget):
         text = f"{label} 已{'开启' if checked else '关闭'}"
         self._set_msg(self.aux_msg, text, "ok")
         self.message.emit(text)
+
+    # ---------------------------------------------------------- EC 工程解锁 ----
+    def _update_ec_unlock_status(self, payload: dict) -> None:
+        ecu = payload.get("ec_unlock") if isinstance(payload.get("ec_unlock"), dict) else None
+        if ecu is None:
+            return
+        smu = bool(ecu.get("smu_disabled"))
+        gpb2 = bool(ecu.get("gpb2_disabled"))
+        self._ecu_smu = smu
+        self._ecu_gpb2 = gpb2
+        self._loading = True
+        try:
+            self.ecu_smu_box.setChecked(smu)
+            self.ecu_gpb2_box.setChecked(gpb2)
+            gpu = ecu.get("gpu") if isinstance(ecu.get("gpu"), dict) else {}
+            if gpu.get("ctgp_offset") is not None:
+                self.ecu_ctgp_spin.setValue(int(gpu["ctgp_offset"]))
+            if gpu.get("db_offset") is not None:
+                self.ecu_db_spin.setValue(int(gpu["db_offset"]))
+        finally:
+            self._loading = False
+        if smu and gpb2:
+            self.ecu_badge.set_state("全解锁 (0x21)", "warn")
+        elif smu:
+            self.ecu_badge.set_state("已解锁 SMU (0x20)", "ok")
+        else:
+            self.ecu_badge.set_state("原厂接管", "muted")
+        dcp = ecu.get("dc_power") if isinstance(ecu.get("dc_power"), dict) else {}
+        if not dcp and isinstance(payload.get("ec_power"), dict):
+            dcp = payload["ec_power"]
+        r41 = ecu.get("reg_0741")
+        r41_s = f"0x0741=0x{int(r41):02X}" if r41 is not None else "0x0741=?"
+        if dcp.get("available"):
+            self.ecu_detail.setText(
+                f"DC-IN {dcp.get('dc_in_w')}W · 系统 {dcp.get('sys_w')}W · "
+                f"{dcp.get('adapter_v')}V/{dcp.get('adapter_a')}A · {r41_s}"
+            )
+        else:
+            self.ecu_detail.setText(f"{r41_s} · 物理性能键保留")
+
+    def _send_ec_unlock(self, spec: str) -> None:
+        if self._online is not True or self._ecu_busy:
+            return
+        self._ecu_busy = True
+        self._update_action_state()
+        self.ecu_msg.setText(f"正在执行 {spec}…")
+        self.bridge.set_ec_unlock(
+            spec,
+            callback=lambda res: self._on_ec_unlock_done(res, spec),
+            err_callback=lambda err: self._on_ec_unlock_err(err),
+        )
+
+    def _on_ec_unlock_toggled(self, _checked: bool) -> None:
+        if self._loading:
+            return
+        smu = self.ecu_smu_box.isChecked()
+        gpb2 = self.ecu_gpb2_box.isChecked()
+        if smu and gpb2:
+            spec = "full"
+        elif smu:
+            spec = "on"
+        else:
+            spec = "off"
+        self._send_ec_unlock(spec)
+
+    def _on_ec_gpu_apply(self) -> None:
+        self._send_ec_unlock(
+            f"gpu ctgp={self.ecu_ctgp_spin.value()} db={self.ecu_db_spin.value()}"
+        )
+
+    def _on_ec_unlock_off(self) -> None:
+        self._send_ec_unlock("off")
+
+    def _on_ec_unlock_refresh(self) -> None:
+        self._send_ec_unlock("status")
+
+    def _on_ec_unlock_done(self, result: Any, spec: str) -> None:
+        self._ecu_busy = False
+        if isinstance(result, dict):
+            self._update_ec_unlock_status(result)
+            detail = result.get("detail") or spec
+            self.ecu_msg.setText(f"已完成：{detail}" if result.get("ok") else f"失败：{detail}")
+        self._update_action_state()
+
+    def _on_ec_unlock_err(self, err: str) -> None:
+        self._ecu_busy = False
+        self.ecu_msg.setText(f"失败：{err}")
+        self._update_action_state()
 
     def _on_aux_error(self, name: str, checked: bool, message: str) -> None:
         self._aux_inflight.discard(name)

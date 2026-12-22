@@ -342,6 +342,15 @@ class DashboardPage(QWidget):
 
         # 指标卡
         self._metrics["wall"].set_value(_fmt(_num(data.get("wall_w")), 1))
+        ecp = data.get("ec_power") if isinstance(data.get("ec_power"), dict) else {}
+        dc_in = _num(ecp.get("dc_in_w"))
+        sys_w = _num(ecp.get("sys_w"))
+        if dc_in is not None:
+            pct = round(dc_in / 280.0 * 100)
+            sys_s = f" · 系统 {int(round(sys_w))}W" if sys_w is not None else ""
+            self._metrics["wall"].set_subtitle(f"EC DC-IN {int(round(dc_in))}W ({pct}%){sys_s}")
+        else:
+            self._metrics["wall"].set_subtitle("")
         self._metrics["pkg"].set_value(_fmt(_num(cpu.get("pkg_w")), 1))
         self._metrics["core"].set_value(_fmt(_num(cpu.get("core_w")), 1))
         pmt = data.get("pmtable") if isinstance(data.get("pmtable"), dict) else {}
