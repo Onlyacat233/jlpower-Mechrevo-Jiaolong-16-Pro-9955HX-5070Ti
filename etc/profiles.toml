@@ -88,6 +88,8 @@ cpu_boost     = 1
 cpu_max_mhz   = 0
 dgpu_powerd   = true
 ctgp_offset   = 0
+# 保守降压平顶曲线：待机 <650mV 保持 +0 零风险，突发 GPU 负载时降压并封顶 2400MHz（约 820mV），距实测 +425MHz 崩溃线留 125MHz 余量
+dgpu_vf       = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 300, cap_mhz = 2400 }
 # mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
 cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
