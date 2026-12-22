@@ -229,7 +229,7 @@ class ECBackend:
         sec = self.cfg.section("ec")
         out: dict[str, Any] = {}
         for key, reg, be in (("cpu", sec.get("reg_rpm_cpu", 0x0464), True),
-                             ("gpu", sec.get("reg_rpm_gpu", 0x046B), False)):
+                             ("gpu", sec.get("reg_rpm_gpu", 0x046C), True)):
             ok1, hi = self.read_reg(int(reg))
             ok2, lo = self.read_reg(int(reg) + 1)
             if ok1 and ok2:

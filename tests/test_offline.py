@@ -1130,7 +1130,7 @@ class TestTopPower(unittest.TestCase):
         return mod
 
     def test_top_msr_all_cores_and_cpu0_fallback(self) -> None:
-        mod = self._load_top_mod()
+        mod = TestTopPower._load_top_mod()
         # 1) Root + MSR: 16 physical cores sum accurately; SoC = pkg - all_cores
         e_unit = 0.5 ** 16
         # Each core +200000 ticks (~3.05 W over 1s), 16 cores = 48.83 W; pkg = 80.0 W
@@ -1173,7 +1173,7 @@ class TestTopPower(unittest.TestCase):
         self.assertIsNone(res2["cpu"]["soc"])
 
     def test_top_hud_ec_and_nvml_d3cold_backoff(self) -> None:
-        mod = self._load_top_mod()
+        mod = TestTopPower._load_top_mod()
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
             (run_dir / "hud_mode.txt").write_text("battery [Office] KSM:off\n")
@@ -1208,7 +1208,7 @@ class TestTopPower(unittest.TestCase):
                 self.assertEqual(m_q.call_count, 2)
 
     def test_top_continuous_reuses_msr_and_slow_cache(self) -> None:
-        mod = self._load_top_mod()
+        mod = TestTopPower._load_top_mod()
         mod._prev.update(pkg=None, core=None, msr_cores=None, msr_unit=None,
                          msr_t=None, core_w=None, soc_w=None, t=None)
         mod._SLOW_CACHE.clear()
@@ -1240,7 +1240,7 @@ class TestTopPower(unittest.TestCase):
         self.assertEqual(r2["cpu"]["core"], r1["cpu"]["core"])
 
     def test_top_portrait_layout_and_help_no_clipping(self) -> None:
-        mod = self._load_top_mod()
+        mod = TestTopPower._load_top_mod()
         sample = {
             "cpu": {"pkg": 54.5, "core": 2.4, "soc": 12.0, "core_scope": "all",
                     "mhz": 5212.0, "epp": "performance", "boost": "1"},
@@ -1294,7 +1294,7 @@ class TestTopPower(unittest.TestCase):
                 self.assertTrue(line.endswith(("╮", "│", "╯")), f"broken help border: {line!r}")
 
     def test_top_fan_val_and_zero_rpm_display(self) -> None:
-        mod = self._load_top_mod()
+        mod = TestTopPower._load_top_mod()
         self.assertEqual(mod._fan_val(0), "0")
         self.assertEqual(mod._fan_val(None), "—")
         self.assertEqual(mod._fan_val(2986), "2986")
@@ -1997,6 +1997,37 @@ class TestOpenRevoFeatures(unittest.TestCase):
                 self.assertTrue(res2["ok"])
                 self.assertFalse(eng.state.pl_modified)
                 self.assertEqual(m_pl.call_args_list[-1][0][0], None)
+
+    def test_ec_gpu_fan_rpm_uses_046c_046d_big_endian(self) -> None:
+        from jlpower.backends import ECBackend
+
+        cfg = load_config(str(ROOT / "etc"))
+        ec = ECBackend(cfg)
+        ec_regs = {
+            0x0464: 0x0C, 0x0465: 0xAF,  # 3247 RPM (big-endian)
+            0x046C: 0x0C, 0x046D: 0xDB,  # 3291 RPM (big-endian)
+            0x075B: 0x6E, 0x075C: 0x6E,
+        }
+        with patch.object(ec, "read_reg", side_effect=lambda reg: (reg in ec_regs, ec_regs.get(reg))):
+            fan = ec.fan_level()
+        self.assertEqual(fan["cpu"], 3247)
+        self.assertEqual(fan["gpu"], 3291)
+
+        mod = TestTopPower._load_top_mod()
+        mod._SLOW_CACHE.update({"t": -1.0, "ec_t": -1.0})
+        top_regs = {**ec_regs, 0x0751: 0x30}
+        with patch.object(mod.os, "geteuid", return_value=0), \
+             patch.object(mod.time, "time", return_value=100.0), \
+             patch.object(mod, "num", return_value=None), \
+             patch.object(mod, "_read_amd_msr_cores", return_value=None), \
+             patch.object(mod, "_phys_core_cpus", return_value=[0]), \
+             patch.object(mod, "hwmon", return_value=None), \
+             patch.object(mod, "ec_read", side_effect=lambda reg: top_regs.get(reg)), \
+             patch.object(mod._NVML, "read", return_value={"throttle": "D3cold"}), \
+             patch.object(mod, "rd", return_value=""):
+            res = mod.collect(continuous=False, include_msr=False, include_slow=False, include_ec_levels=True)
+        self.assertEqual(res["fan"]["rpm"], 3247)
+        self.assertEqual(res["fan"]["rpm_gpu"], 3291)
 
 
 if __name__ == "__main__":
