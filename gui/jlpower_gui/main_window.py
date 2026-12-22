@@ -207,7 +207,7 @@ class TopBar(QFrame):
             ("power", "电源"),
             ("ec", "EC 物理键"),
             ("dgpu", "dGPU"),
-            ("wall", "整机估算"),
+            ("wall", "整机功耗"),
         ):
             chip = _Chip(title, "—", self)
             self.chips[key] = chip.value_label
@@ -321,6 +321,7 @@ class MainWindow(QMainWindow):
         self._status: dict[str, Any] = {}
         self._online: bool | None = None
         self._wall_w: float | None = None
+        self._dc_in_w: float | None = None
         self._nav_buttons: list[QPushButton] = []
 
         self.setWindowTitle(APP_TITLE)
@@ -632,20 +633,22 @@ class MainWindow(QMainWindow):
             dgpu_txt = "—"
         self.topbar.set_chip("dgpu", dgpu_txt)
 
-        # 整机估算（telemetry 每秒更新；status 里若带 wall_w 则优先采用）
+        # 整机功耗（telemetry 每秒更新；status 里若带 wall_w 则仅在无 DC-IN 时采用）
         wall = _to_float(status.get("wall_w"))
         if wall is not None:
             self._wall_w = wall
-        self.topbar.set_chip(
-            "wall", f"{self._wall_w:.1f} W" if self._wall_w is not None else "— W"
-        )
+        if self._dc_in_w is None:
+            self.topbar.set_chip(
+                "wall", f"{self._wall_w:.1f} W (估)" if self._wall_w is not None else "— W"
+            )
 
     def set_wall_power(self, watts: float | None) -> None:
-        """由 telemetry 更新顶部「整机估算」芯片。"""
+        """由 telemetry 更新顶部「整机功耗」芯片。"""
         self._wall_w = watts
-        self.topbar.set_chip(
-            "wall", f"{watts:.1f} W" if watts is not None else "— W"
-        )
+        if self._dc_in_w is None:
+            self.topbar.set_chip(
+                "wall", f"{watts:.1f} W (估)" if watts is not None else "— W"
+            )
 
     def _on_telemetry_sample(self, data: dict) -> None:
         if not isinstance(data, dict):
@@ -654,10 +657,13 @@ class MainWindow(QMainWindow):
         self._wall_w = watts
         ecp = data.get("ec_power") if isinstance(data.get("ec_power"), dict) else {}
         dc_in = _to_float(ecp.get("dc_in_w"))
-        if watts is not None and dc_in is not None:
-            self.topbar.set_chip("wall", f"{watts:.1f} W · DC {dc_in:.0f}W")
+        self._dc_in_w = dc_in
+        if dc_in is not None:
+            self.topbar.set_chip("wall", f"{dc_in:.0f} W (DC)")
+        elif watts is not None:
+            self.topbar.set_chip("wall", f"{watts:.1f} W (估)")
         else:
-            self.topbar.set_chip("wall", f"{watts:.1f} W" if watts is not None else "— W")
+            self.topbar.set_chip("wall", "— W")
 
     def _show_dashboard_message(self, text: str) -> None:
         self._status_bar.showMessage(str(text)[:200], 6000)

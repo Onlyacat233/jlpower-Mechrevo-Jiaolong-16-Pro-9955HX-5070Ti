@@ -58,7 +58,8 @@ FREQ_SERIES: list[SeriesSpec] = [
 ]
 
 METRIC_SPECS: tuple[tuple[str, str, str], ...] = (
-    ("wall", "整机估算", "W"),
+    ("wall", "整机功耗", "W"),
+    ("chips", "CPU+GPU", "W"),
     ("pkg", "CPU 封装", "W"),
     ("core", "CPU 核心", "W"),
     ("dgpu", "dGPU", "W"),
@@ -341,17 +342,37 @@ class DashboardPage(QWidget):
         )
 
         # 指标卡
-        self._metrics["wall"].set_value(_fmt(_num(data.get("wall_w")), 1))
+        wall_w = _num(data.get("wall_w"))
         ecp = data.get("ec_power") if isinstance(data.get("ec_power"), dict) else {}
         dc_in = _num(ecp.get("dc_in_w"))
         sys_w = _num(ecp.get("sys_w"))
         if dc_in is not None:
             pct = round(dc_in / 280.0 * 100)
+            self._metrics["wall"].set_value(_fmt(dc_in, 1))
             sys_s = f" · 系统 {int(round(sys_w))}W" if sys_w is not None else ""
-            self._metrics["wall"].set_subtitle(f"EC DC-IN {int(round(dc_in))}W ({pct}%){sys_s}")
+            self._metrics["wall"].set_subtitle(f"EC DC-IN {pct}%{sys_s}")
         else:
-            self._metrics["wall"].set_subtitle("")
-        self._metrics["pkg"].set_value(_fmt(_num(cpu.get("pkg_w")), 1))
+            self._metrics["wall"].set_value(_fmt(wall_w, 1))
+            self._metrics["wall"].set_subtitle("墙插估算" if wall_w is not None else "")
+
+        pkg_w = _num(cpu.get("pkg_w"))
+        dgpu_w = 0.0 if dgpu_sleeping else _num(dgpu.get("power_w"))
+        if pkg_w is not None and dgpu_w is not None:
+            chips_w: float | None = pkg_w + dgpu_w
+        elif pkg_w is not None:
+            chips_w = pkg_w
+        elif dgpu_w is not None:
+            chips_w = dgpu_w
+        else:
+            chips_w = None
+        self._metrics["chips"].set_value(_fmt(chips_w, 1))
+        if chips_w is not None:
+            gpu_sub = "休眠" if dgpu_sleeping else f"{_fmt(dgpu_w, 1)}W"
+            self._metrics["chips"].set_subtitle(f"CPU {_fmt(pkg_w, 1)}W + GPU {gpu_sub}")
+        else:
+            self._metrics["chips"].set_subtitle("")
+
+        self._metrics["pkg"].set_value(_fmt(pkg_w, 1))
         self._metrics["core"].set_value(_fmt(_num(cpu.get("core_w")), 1))
         pmt = data.get("pmtable") if isinstance(data.get("pmtable"), dict) else {}
         pkg_parts: list[str] = []
