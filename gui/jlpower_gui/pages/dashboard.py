@@ -347,10 +347,12 @@ class DashboardPage(QWidget):
         dc_in = _num(ecp.get("dc_in_w"))
         sys_w = _num(ecp.get("sys_w"))
         if dc_in is not None:
-            pct = round(dc_in / 280.0 * 100)
+            rated_w = _num(ecp.get("adapter_w")) or 280.0
+            pct = round(dc_in / rated_w * 100)
             self._metrics["wall"].set_value(_fmt(dc_in, 1))
+            tier_s = f" ({int(round(rated_w))}W档)" if abs(rated_w - 280.0) >= 1.0 else ""
             sys_s = f" · 系统 {int(round(sys_w))}W" if sys_w is not None else ""
-            self._metrics["wall"].set_subtitle(f"EC DC-IN {pct}%{sys_s}")
+            self._metrics["wall"].set_subtitle(f"EC DC-IN {pct}%{tier_s}{sys_s}")
         else:
             self._metrics["wall"].set_value(_fmt(wall_w, 1))
             self._metrics["wall"].set_subtitle("墙插估算" if wall_w is not None else "")
