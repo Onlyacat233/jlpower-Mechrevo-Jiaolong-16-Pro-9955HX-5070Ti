@@ -36,10 +36,10 @@ dgpu_powerd   = true
 ctgp_offset   = 60
 dgpu_core_offset = 300
 dgpu_core_max    = 3200
-dgpu_mem_offset  = 1500
+dgpu_mem_offset  = 1750
 # 2026-12-13 实测：nvidia-open 620.85.02 + 7.3.8 下对 game 档下发 dgpu_vf 会触发 P8/25W 死锁，故 game 保留跨驱动版本的 NVML +300/+1500 稳态甜点；
 # 当前 620.73.04 + 7.3.6 下 200W VBIOS 实测 +300/+1500 可稳跑 2985MHz / ~195W (峰值 206W, 78℃)；+1500MHz(14751) 为 GDDR7 甜点
-dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 375, cap_mhz = 2947 }
+dgpu_vf          = { protect_below_mv = 650, knots = [[650, 0], [750, 400], [825, 400], [900, 385], [960, 375]], cap_mhz = 2947 }
 mux           = "direct"
 cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
@@ -64,9 +64,9 @@ dgpu_powerd   = true
 ctgp_offset   = 60
 dgpu_core_offset = 350
 dgpu_core_max    = 3150
-dgpu_mem_offset  = 1500
+dgpu_mem_offset  = 1750
 # 2026-12-23 实测：+375 MHz 抬升并在 3090 MHz 尾部拉平（约 980mV 平顶，兼顾高频算力与零 Xid 稳定性）
-dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 375, cap_mhz = 3090 }
+dgpu_vf          = { protect_below_mv = 650, knots = [[650, 0], [750, 400], [825, 400], [920, 385], [1000, 375]], cap_mhz = 3090 }
 dgpu_lock_in_hybrid = true
 mux           = "direct"
 cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
@@ -206,6 +206,7 @@ dgpu_powerd   = false
 ctgp_offset   = 0
 dgpu_core_offset = 0
 dgpu_core_max = 1950
+dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 400, cap_mhz = 1950 }
 cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 240
@@ -233,8 +234,8 @@ dgpu_powerd   = true
 ctgp_offset   = 60
 dgpu_core_offset = 375
 dgpu_core_max    = 3090
-dgpu_mem_offset  = 1500
-dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 375, cap_mhz = 3090 }
+dgpu_mem_offset  = 1750
+dgpu_vf          = { protect_below_mv = 650, knots = [[650, 0], [750, 415], [825, 415], [920, 390], [1000, 375]], cap_mhz = 3150 }
 cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 300
