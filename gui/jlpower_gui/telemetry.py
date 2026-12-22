@@ -686,12 +686,15 @@ class TelemetryCollector:
                 pass
         if "DC_IN" not in out:
             return None
-        return {
+        res = {
             "dc_in_w": out["DC_IN"],
             "sys_w": out.get("SYS"),
             "adapter_v": out.get("V"),
             "adapter_a": out.get("A"),
         }
+        if "ADPT_W" in out:
+            res["adapter_w"] = out["ADPT_W"]
+        return res
 
     # ---------------------------------------------------------- NVMe ----
     def _collect_nvme(self, now_mono: float) -> list[dict[str, Any]]:

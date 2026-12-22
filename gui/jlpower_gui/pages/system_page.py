@@ -380,78 +380,6 @@ class SystemPage(QWidget):
         layout.addStretch(1)
         return card
 
-    def _build_ec_unlock_card(self, parent: QWidget) -> QFrame:
-        card, layout = self._card(parent)
-        head = QHBoxLayout()
-        head.addWidget(self._card_title("EC 工程解锁与 DC-IN 功率计", card))
-        head.addStretch(1)
-        tag = QLabel("SetEcUnlock", card)
-        tag.setObjectName("SectionHint")
-        head.addWidget(tag)
-        layout.addLayout(head)
-
-        status_row = QHBoxLayout()
-        status_row.setSpacing(8)
-        self.ecu_badge = StatusBadge("原厂接管", "muted", card)
-        self.ecu_detail = QLabel("等待守护进程状态…", card)
-        self.ecu_detail.setObjectName("SectionHint")
-        self.ecu_detail.setWordWrap(True)
-        status_row.addWidget(self.ecu_badge, 0, Qt.AlignmentFlag.AlignTop)
-        status_row.addWidget(self.ecu_detail, 1)
-        layout.addLayout(status_row)
-
-        self.ecu_smu_box = QCheckBox(
-            "解除 EC 温度/功耗限制 (0x09EE bit5：屏蔽 85℃ 墙与 -5W 步降，保留物理性能键)",
-            card,
-        )
-        self.ecu_smu_box.setEnabled(False)
-        self.ecu_smu_box.toggled.connect(self._on_ec_unlock_toggled)
-        layout.addWidget(self.ecu_smu_box)
-
-        self.ecu_gpb2_box = QCheckBox(
-            "屏蔽 EC GPB2 引脚 (0x09EE bit0，注意 280W 电源余量；硬件 ACPROCHOT 仍兜底)",
-            card,
-        )
-        self.ecu_gpb2_box.setEnabled(False)
-        self.ecu_gpb2_box.toggled.connect(self._on_ec_unlock_toggled)
-        layout.addWidget(self.ecu_gpb2_box)
-
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addWidget(QLabel("GPU cTGP 偏置(W):", card))
-        self.ecu_ctgp_spin = QSpinBox(card)
-        self.ecu_ctgp_spin.setRange(0, 100)
-        self.ecu_ctgp_spin.setEnabled(False)
-        row.addWidget(self.ecu_ctgp_spin)
-        row.addWidget(QLabel("DB 偏置(W):", card))
-        self.ecu_db_spin = QSpinBox(card)
-        self.ecu_db_spin.setRange(0, 50)
-        self.ecu_db_spin.setEnabled(False)
-        row.addWidget(self.ecu_db_spin)
-        self.ecu_gpu_btn = QPushButton("应用 GPU 偏置", card)
-        self.ecu_gpu_btn.setObjectName("SmallButton")
-        self.ecu_gpu_btn.setEnabled(False)
-        self.ecu_gpu_btn.clicked.connect(self._on_ec_gpu_apply)
-        row.addWidget(self.ecu_gpu_btn)
-        row.addStretch(1)
-        self.ecu_off_btn = QPushButton("恢复原厂 (off)", card)
-        self.ecu_off_btn.setObjectName("SmallButton")
-        self.ecu_off_btn.setEnabled(False)
-        self.ecu_off_btn.clicked.connect(self._on_ec_unlock_off)
-        row.addWidget(self.ecu_off_btn)
-        self.ecu_refresh_btn = QPushButton("刷新", card)
-        self.ecu_refresh_btn.setObjectName("SmallButton")
-        self.ecu_refresh_btn.setEnabled(False)
-        self.ecu_refresh_btn.clicked.connect(self._on_ec_unlock_refresh)
-        row.addWidget(self.ecu_refresh_btn)
-        layout.addLayout(row)
-
-        self.ecu_msg = QLabel("", card)
-        self.ecu_msg.setObjectName("InlineStatus")
-        self.ecu_msg.setWordWrap(True)
-        layout.addWidget(self.ecu_msg)
-        return card
-
     def _build_mux_card(self, parent: QWidget) -> QFrame:
         card, layout = self._card(parent)
         head = QHBoxLayout()
@@ -574,6 +502,30 @@ class SystemPage(QWidget):
         self.ecu_refresh_btn.clicked.connect(self._on_ec_unlock_refresh)
         row.addWidget(self.ecu_refresh_btn)
         layout.addLayout(row)
+
+        adpt_row = QHBoxLayout()
+        adpt_row.setSpacing(8)
+        adpt_row.addWidget(QLabel("适配器输入限流 (0x0D42):", card))
+        self.ecu_adapter_combo = QComboBox(card)
+        self.ecu_adapter_combo.addItem("原厂 280W (0x0800 · 安全默认)", "auto")
+        self.ecu_adapter_combo.addItem("330W 档 (0x0A00 · 输入限流 +25%)", "330")
+        self.ecu_adapter_combo.addItem("420W 顶配档 (0x0D00 · 输入限流 +62.5%)", "420")
+        self.ecu_adapter_combo.setEnabled(False)
+        adpt_row.addWidget(self.ecu_adapter_combo, 1)
+        self.ecu_adapter_btn = QPushButton("应用限流档位", card)
+        self.ecu_adapter_btn.setObjectName("SmallButton")
+        self.ecu_adapter_btn.setEnabled(False)
+        self.ecu_adapter_btn.clicked.connect(self._on_ec_adapter_apply)
+        adpt_row.addWidget(self.ecu_adapter_btn)
+        layout.addLayout(adpt_row)
+
+        adpt_hint = QLabel(
+            "注意：原装 280W 电源超载运行高档位可能触发适配器自身过流保护断电；点「恢复原厂」或重启即还原。",
+            card,
+        )
+        adpt_hint.setObjectName("SectionHint")
+        adpt_hint.setWordWrap(True)
+        layout.addWidget(adpt_hint)
 
         self.ecu_msg = QLabel("", card)
         self.ecu_msg.setObjectName("InlineStatus")
@@ -714,6 +666,8 @@ class SystemPage(QWidget):
             self.ecu_gpu_btn,
             self.ecu_off_btn,
             self.ecu_refresh_btn,
+            self.ecu_adapter_combo,
+            self.ecu_adapter_btn,
         ):
             w.setEnabled(online and not self._ecu_busy)
         self.watcher_save_btn.setEnabled(online and not self._saving_watcher)
@@ -1101,12 +1055,24 @@ class SystemPage(QWidget):
                 self.ecu_ctgp_spin.setValue(int(gpu["ctgp_offset"]))
             if gpu.get("db_offset") is not None:
                 self.ecu_db_spin.setValue(int(gpu["db_offset"]))
+            adpt = ecu.get("adapter") if isinstance(ecu.get("adapter"), dict) else {}
+            tier = str(adpt.get("tier") or "")
+            target_data = tier if (adpt.get("is_overridden") and tier in ("330", "420")) else "auto"
+            idx = self.ecu_adapter_combo.findData(target_data)
+            if idx >= 0:
+                self.ecu_adapter_combo.setCurrentIndex(idx)
         finally:
             self._loading = False
+        adpt = ecu.get("adapter") if isinstance(ecu.get("adapter"), dict) else {}
+        adpt_over = bool(adpt.get("is_overridden"))
+        adpt_tier = adpt.get("tier")
+        adpt_tag = f" · {adpt_tier}W" if (adpt_over and adpt_tier) else ""
         if smu and gpb2:
-            self.ecu_badge.set_state("全解锁 (0x21)", "warn")
+            self.ecu_badge.set_state(f"全解锁 (0x21){adpt_tag}", "warn")
         elif smu:
-            self.ecu_badge.set_state("已解锁 SMU (0x20)", "ok")
+            self.ecu_badge.set_state(f"已解锁 SMU (0x20){adpt_tag}", "warn" if adpt_over else "ok")
+        elif adpt_over and adpt_tier:
+            self.ecu_badge.set_state(f"限流 {adpt_tier}W", "warn")
         else:
             self.ecu_badge.set_state("原厂接管", "muted")
         dcp = ecu.get("dc_power") if isinstance(ecu.get("dc_power"), dict) else {}
@@ -1114,13 +1080,21 @@ class SystemPage(QWidget):
             dcp = payload["ec_power"]
         r41 = ecu.get("reg_0741")
         r41_s = f"0x0741=0x{int(r41):02X}" if r41 is not None else "0x0741=?"
+        adpt_parts: list[str] = []
+        if adpt.get("watt_w") is not None:
+            iin_s = f" ({adpt['input_current_hex']})" if adpt.get("input_current_hex") else ""
+            adpt_parts.append(f"限流 {adpt['watt_w']}W{iin_s}")
         if dcp.get("available"):
-            self.ecu_detail.setText(
-                f"DC-IN {dcp.get('dc_in_w')}W · 系统 {dcp.get('sys_w')}W · "
-                f"{dcp.get('adapter_v')}V/{dcp.get('adapter_a')}A · {r41_s}"
-            )
+            parts = [
+                f"DC-IN {dcp.get('dc_in_w')}W",
+                f"系统 {dcp.get('sys_w')}W",
+                f"{dcp.get('adapter_v')}V/{dcp.get('adapter_a')}A",
+                *adpt_parts,
+                r41_s,
+            ]
+            self.ecu_detail.setText(" · ".join(parts))
         else:
-            self.ecu_detail.setText(f"{r41_s} · 物理性能键保留")
+            self.ecu_detail.setText(" · ".join([*adpt_parts, r41_s, "物理性能键保留"]))
 
     def _send_ec_unlock(self, spec: str) -> None:
         if self._online is not True or self._ecu_busy:
@@ -1151,6 +1125,10 @@ class SystemPage(QWidget):
         self._send_ec_unlock(
             f"gpu ctgp={self.ecu_ctgp_spin.value()} db={self.ecu_db_spin.value()}"
         )
+
+    def _on_ec_adapter_apply(self) -> None:
+        tier = str(self.ecu_adapter_combo.currentData() or "auto")
+        self._send_ec_unlock(f"adapter {tier}")
 
     def _on_ec_unlock_off(self) -> None:
         self._send_ec_unlock("off")

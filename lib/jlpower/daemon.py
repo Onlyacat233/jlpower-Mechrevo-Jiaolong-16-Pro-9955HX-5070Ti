@@ -105,10 +105,11 @@ class Daemon:
             if self.engine.ec.available:
                 dcp = self.engine.ec.read_dc_power()
                 if dcp.get("available"):
+                    adpt_s = f" ADPT_W={dcp['adapter_w']}" if dcp.get("adapter_w") else ""
                     files.append((
                         "hud_power.txt",
                         f"DC_IN={dcp['dc_in_w']} SYS={dcp['sys_w']} "
-                        f"V={dcp['adapter_v']} A={dcp['adapter_a']}\n",
+                        f"V={dcp['adapter_v']} A={dcp['adapter_a']}{adpt_s}\n",
                     ))
             for fname, content in files:
                 tmp = rdir / f".{fname}.tmp"

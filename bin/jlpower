@@ -538,6 +538,7 @@ def main(argv: list[str] | None = None) -> int:
             "  jlpower ec-unlock on                     置位 0x09EE bit5（解除限制一 85℃ 与限制二步降）\n"
             "  jlpower ec-unlock full                   同时置位 bit5+bit0（含 EC GPB2；注意 280W 电源余量）\n"
             "  jlpower ec-unlock off                    恢复原厂 EC 接管\n"
+            "  jlpower ec-unlock adapter <auto|280|330|420>  切换 EC 适配器限流档位\n"
             "  jlpower ec-unlock gpu [ctgp=N] [db=N]    调整 EC GPU cTGP/Dynamic Boost 偏置"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,

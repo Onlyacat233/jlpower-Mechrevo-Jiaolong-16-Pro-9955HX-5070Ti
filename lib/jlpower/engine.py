@@ -102,6 +102,17 @@ class Engine:
         if "cpu_curve_shaper" in prof:
             cs = prof["cpu_curve_shaper"]
             do("CPU.curve_shaper", lambda: self.cpu.apply_curve_shaper(cs))
+        if "ec_unlock" in prof:
+            mode = str(prof["ec_unlock"] or "off").strip().lower()
+            if mode == "full":
+                do("EC.unlock=full", lambda: self.ec.set_ec_unlock(True, True))
+            elif mode == "on":
+                do("EC.unlock=on", lambda: self.ec.set_ec_unlock(True, False))
+            else:
+                do("EC.unlock=off", lambda: self.ec.set_ec_unlock(False, False))
+        if "ec_adapter_tier" in prof:
+            tier = str(prof["ec_adapter_tier"] or "auto").strip().lower()
+            do(f"EC.adapter={tier}", lambda: self.ec.set_adapter_limit(tier))
 
         # 3) GPU：Dynamic Boost / cTGP / V/F 频率偏移与逐点曲线
         if "dgpu_powerd" in prof:
@@ -292,6 +303,7 @@ class Engine:
             self.cpu.set_online_cores(0),
             self.ec.set_quiet_boost(0),
             self.ec.set_ec_unlock(False, False),
+            self.ec.set_adapter_limit("auto"),
             self.ec.set_perf_mode("balanced", force=True),
             self.cpu.set_epp("balance_performance"),
             self.cpu.set_boost(True),
@@ -704,6 +716,13 @@ class Engine:
             return {"ok": st.ok, "detail": st.detail, "ec_unlock": self.ec.ec_unlock_status()}
         if cmd == "off":
             st = self.ec.set_ec_unlock(False, False)
+            st_a = self.ec.set_adapter_limit("auto")
+            ok = st.ok and st_a.ok
+            detail = f"{st.detail}; {st_a.detail}" if st_a.detail else st.detail
+            return {"ok": ok, "detail": detail, "ec_unlock": self.ec.ec_unlock_status()}
+        if cmd == "adapter":
+            tier = tokens[1] if len(tokens) > 1 else "auto"
+            st = self.ec.set_adapter_limit(tier)
             return {"ok": st.ok, "detail": st.detail, "ec_unlock": self.ec.ec_unlock_status()}
         if cmd == "gpu":
             ctgp = db = None

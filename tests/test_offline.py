@@ -2109,6 +2109,63 @@ class TestEcAdvancedFeatures(unittest.TestCase):
             res = mod._read_hud_power()
         self.assertEqual(res, {"dc_in_w": 102, "sys_w": 92, "adapter_v": 20.0, "adapter_a": 4.7})
 
+    def test_ec_adapter_limit_status_and_set(self):
+        ec = self._make_ec()
+        mem = {
+            0x049F: 0x42,  # hw_case = 8 (280W)
+            0x0DFF: 0xA5,
+            0x0D42: 0x08,
+            0x08B8: 0x28,
+            0x083A: 0x00,
+            0x083B: 0x08,
+            0x0741: 0x04,
+            0x09EE: 0x20,
+        }
+        writes: list[tuple[int, int]] = []
+
+        def fake_read(a):
+            return True, mem.get(a, 0)
+
+        def fake_write(a, v):
+            writes.append((a, v))
+            mem[a] = v
+            if a == 0x0D42:
+                if v == 0x00:
+                    mem[0x08B8], mem[0x083B] = 0x33, 0x0A
+                elif v == 0x0B:
+                    mem[0x08B8], mem[0x083B] = 0x42, 0x0D
+                else:
+                    mem[0x08B8], mem[0x083B] = 0x28, 0x08
+            return Step(f"0x{a:04X}", True, "ok")
+
+        with patch.object(ec, "wmi_read_reg", side_effect=fake_read), \
+             patch.object(ec, "wmi_write_reg", side_effect=fake_write):
+            st0 = ec.adapter_limit_status()
+            self.assertEqual(st0["watt_w"], 280)
+            self.assertEqual(st0["input_current_hex"], "0x0800")
+            self.assertFalse(st0["is_overridden"])
+
+            r330 = ec.set_adapter_limit("330")
+            self.assertTrue(r330.ok)
+            st1 = ec.adapter_limit_status()
+            self.assertEqual(st1["tier"], "330")
+            self.assertEqual(st1["watt_w"], 330)
+            self.assertEqual(st1["input_current_hex"], "0x0A00")
+            self.assertTrue(st1["is_overridden"])
+
+            r420 = ec.set_adapter_limit("420")
+            self.assertTrue(r420.ok)
+            st2 = ec.adapter_limit_status()
+            self.assertEqual(st2["tier"], "420")
+            self.assertEqual(st2["watt_w"], 420)
+            self.assertEqual(st2["input_current_hex"], "0x0D00")
+
+            rauto = ec.set_adapter_limit("auto")
+            self.assertTrue(rauto.ok)
+            self.assertEqual(mem[0x0D42], 0x08)
+            self.assertEqual(ec.adapter_limit_status()["input_current_hex"], "0x0800")
+            self.assertFalse(any(a == 0x0741 for a, _ in writes))
+
 
 if __name__ == "__main__":
     unittest.main()

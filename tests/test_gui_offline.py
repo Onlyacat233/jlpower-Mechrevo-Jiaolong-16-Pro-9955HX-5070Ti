@@ -593,6 +593,26 @@ class TestGuiOffline(unittest.TestCase):
         system.ecu_off_btn.click()
         self.assertTrue(wait_until(lambda: ("SetEcUnlock", "off") in self.client.calls, 3))
 
+        # 适配器限流档位联动同步与下发
+        system._on_status({
+            "ec_unlock": {
+                "available": True,
+                "smu_disabled": True,
+                "gpb2_disabled": False,
+                "reg_0741": 0x04,
+                "gpu": {"ctgp_offset": 60, "db_offset": 25},
+                "dc_power": {"available": True, "dc_in_w": 240, "sys_w": 230, "adapter_v": 20.0, "adapter_a": 12.0, "adapter_w": 330},
+                "adapter": {"available": True, "tier": "330", "watt_w": 330, "input_current_hex": "0x0A00", "is_overridden": True},
+            }
+        })
+        self.assertEqual(system.ecu_adapter_combo.currentData(), "330")
+        self.assertIn("330W", system.ecu_badge.text())
+        self.assertIn("限流 330W (0x0A00)", system.ecu_detail.text())
+        idx420 = system.ecu_adapter_combo.findData("420")
+        system.ecu_adapter_combo.setCurrentIndex(idx420)
+        system.ecu_adapter_btn.click()
+        self.assertTrue(wait_until(lambda: ("SetEcUnlock", "adapter 420") in self.client.calls, 3))
+
     def test_dashboard_ec_power_and_cpu_gpu_card(self) -> None:
         dash = self.window.dashboard
         self.assertEqual(dash._metrics["wall"].title_label.text(), "整机功耗")

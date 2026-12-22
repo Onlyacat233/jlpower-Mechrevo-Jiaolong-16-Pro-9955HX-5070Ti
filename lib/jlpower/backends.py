@@ -124,6 +124,14 @@ class ECBackend:
     REG_EC_UNLOCK = 0x09EE
     BIT_EC_UNLOCK_SMU = 0x20
     BIT_EC_UNLOCK_GPB2 = 0x01
+    REG_ADPT_HW = 0x049F
+    REG_ADPT_WATT_BCD = 0x08B8
+    REG_CHG_IIN_LO = 0x083A
+    REG_CHG_IIN_HI = 0x083B
+    REG_ADPT_OVR_MAGIC = 0x0DFF
+    REG_ADPT_OVR_CASE = 0x0D42
+    ADAPTER_TIER_CASES: dict[str, int] = {"280": 0x08, "330": 0x00, "420": 0x0B}
+    ADAPTER_CASE_LABELS: dict[int, str] = {0x08: "280", 0x00: "330", 0x0B: "420"}
     REG_CTGP_CTRL = 0x0743
     REG_CTGP_OFFSET = 0x0744
     REG_TPP_OFFSET = 0x0745
@@ -420,13 +428,102 @@ class ECBackend:
             if not ok:
                 return {"available": False}
             vals[addr] = int(v) & 0xFF
-        return {
+        res: dict[str, Any] = {
             "available": True,
             "dc_in_w": (vals[self.REG_DC_IN_HI] << 8) | vals[self.REG_DC_IN_LO],
             "sys_w": (vals[self.REG_SYS_W_HI] << 8) | vals[self.REG_SYS_W_LO],
             "adapter_v": round(vals[self.REG_ADP_V] / 10.0, 1),
             "adapter_a": round(vals[self.REG_ADP_A] / 10.0, 1),
         }
+        try:
+            ok_w, v_w = self.wmi_read_reg(self.REG_ADPT_WATT_BCD)
+        except KeyError:
+            ok_w, v_w = False, None
+        if ok_w:
+            b = int(v_w) & 0xFF
+            hi, lo = (b >> 4) & 0x0F, b & 0x0F
+            if hi <= 9 and lo <= 9 and (hi or lo):
+                res["adapter_w"] = (hi * 10 + lo) * 10
+        return res
+
+    def adapter_limit_status(self) -> dict[str, Any]:
+        """读取 EC 适配器档位覆写（0x0DFF/0x0D42）、BCD 功率（0x08B8）与充电芯片限流（0x083A..0x083B）。"""
+        if not self.enabled or not self.available:
+            return {"available": False}
+        vals: dict[int, int] = {}
+        for addr in (
+            self.REG_ADPT_HW,
+            self.REG_ADPT_OVR_MAGIC,
+            self.REG_ADPT_OVR_CASE,
+            self.REG_ADPT_WATT_BCD,
+            self.REG_CHG_IIN_LO,
+            self.REG_CHG_IIN_HI,
+        ):
+            ok, v = self.wmi_read_reg(addr)
+            if ok:
+                vals[addr] = int(v) & 0xFF
+        if not vals:
+            return {"available": False}
+        hw_case = ((vals[self.REG_ADPT_HW] >> 3) & 0x0F) if self.REG_ADPT_HW in vals else None
+        magic = vals.get(self.REG_ADPT_OVR_MAGIC)
+        cur_case = vals.get(self.REG_ADPT_OVR_CASE)
+        watt_w: int | None = None
+        if self.REG_ADPT_WATT_BCD in vals:
+            b = vals[self.REG_ADPT_WATT_BCD]
+            hi, lo = (b >> 4) & 0x0F, b & 0x0F
+            if hi <= 9 and lo <= 9 and (hi or lo):
+                watt_w = (hi * 10 + lo) * 10
+        reg3f = (
+            ((vals[self.REG_CHG_IIN_HI] << 8) | vals[self.REG_CHG_IIN_LO])
+            if (self.REG_CHG_IIN_HI in vals and self.REG_CHG_IIN_LO in vals)
+            else None
+        )
+        tier = (
+            self.ADAPTER_CASE_LABELS.get(cur_case, f"case_{cur_case}")
+            if cur_case is not None
+            else None
+        )
+        return {
+            "available": True,
+            "hw_case": hw_case,
+            "override_active": magic == 0xA5,
+            "case": cur_case,
+            "tier": tier,
+            "watt_w": watt_w,
+            "input_current_raw": reg3f,
+            "input_current_hex": f"0x{reg3f:04X}" if reg3f is not None else None,
+            "is_overridden": bool(
+                magic == 0xA5
+                and hw_case is not None
+                and cur_case is not None
+                and cur_case != hw_case
+            ),
+        }
+
+    def set_adapter_limit(self, tier: str = "auto") -> Step:
+        """通过 0x0DFF=0xA5 + 0x0D42 切换 EC 适配器档位与充电芯片输入限流，不触碰 0x0741。"""
+        name = f"EC.adapter_limit({tier})"
+        if not self.enabled:
+            return Step(name, True, "已禁用", skipped=True)
+        if not self.available:
+            return Step(name, False, self._err)
+        key = str(tier or "auto").strip().lower()
+        if key in ("auto", "default", "off", "restore"):
+            ok_hw, v_hw = self.wmi_read_reg(self.REG_ADPT_HW)
+            target_case = ((int(v_hw) >> 3) & 0x0F) if ok_hw else 0x08
+            label = "auto"
+        elif key in self.ADAPTER_TIER_CASES:
+            target_case = self.ADAPTER_TIER_CASES[key]
+            label = f"{key}W"
+        else:
+            return Step(name, False, f"不支持的适配器档位: {tier}（支持 auto/280/330/420）")
+        ok_m, cur_m = self.wmi_read_reg(self.REG_ADPT_OVR_MAGIC)
+        if not ok_m or (int(cur_m) & 0xFF) != 0xA5:
+            st_m = self.wmi_write_reg(self.REG_ADPT_OVR_MAGIC, 0xA5)
+            if not st_m.ok:
+                return Step(name, False, f"写 0x0DFF 失败: {st_m.detail}")
+        st = self.wmi_write_reg(self.REG_ADPT_OVR_CASE, target_case)
+        return Step(name, st.ok, f"0x0D42=0x{target_case:02X} ({label})" if st.ok else st.detail)
 
     def ec_unlock_status(self) -> dict[str, Any]:
         """读取 0x09EE 解锁位、0x0741、GPU cTGP/DB 偏置与 DC-IN 功率计。"""
@@ -456,6 +553,7 @@ class ECBackend:
             "reg_0741": raw41,
             "gpu": gpu_regs,
             "dc_power": self.read_dc_power(),
+            "adapter": self.adapter_limit_status(),
         }
 
     def set_ec_unlock(self, smu_disable: bool, gpb2_disable: bool = False) -> Step:
