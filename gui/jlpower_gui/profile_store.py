@@ -247,6 +247,11 @@ def profile_tags(profile: dict[str, Any]) -> list[str]:
         tags.append(f"cTGP +{ctgp}W")
         has_power_tag = True
 
+    dgpu_pl = _as_int(profile.get("dgpu_power_limit"))
+    if dgpu_pl is not None and dgpu_pl > 0:
+        tags.append(f"GPU {dgpu_pl}W")
+        has_power_tag = True
+
     if not has_power_tag:
         ec_perf = profile.get("ec_perf")
         if isinstance(ec_perf, str) and ec_perf in EC_PERF_LABELS:

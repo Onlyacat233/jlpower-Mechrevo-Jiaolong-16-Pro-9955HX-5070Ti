@@ -1783,8 +1783,13 @@ class TestOpenRevoFeatures(unittest.TestCase):
         from jlpower.amd_smu import PmTableBackend, SmnMailbox
 
         buf = bytearray(0x994)
+        struct.pack_into("<f", buf, 0x0000, 75.0)
+        struct.pack_into("<f", buf, 0x0004, 55.4)
         struct.pack_into("<f", buf, 0x0008, 85.0)
         struct.pack_into("<f", buf, 0x000C, 32.5)
+        struct.pack_into("<f", buf, 0x0010, 75.0)
+        struct.pack_into("<f", buf, 0x0020, 80.0)
+        struct.pack_into("<f", buf, 0x0024, 76.25)
         struct.pack_into("<f", buf, 0x0028, 95.0)
         struct.pack_into("<f", buf, 0x002C, 67.25)
         struct.pack_into("<f", buf, 0x0048, 1.36)
@@ -1793,6 +1798,8 @@ class TestOpenRevoFeatures(unittest.TestCase):
         struct.pack_into("<f", buf, 0x0054, 5.2)
         struct.pack_into("<f", buf, 0x0058, 6.1)
         struct.pack_into("<f", buf, 0x005C, 1.9)
+        struct.pack_into("<f", buf, 0x00FC, 110.0)
+        struct.pack_into("<f", buf, 0x0100, 60.25)
         struct.pack_into("<f", buf, 0x04B4, 3.75)
         struct.pack_into("<f", buf, 0x04F4, 1.18)
         struct.pack_into("<f", buf, 0x0534, 66.5)
@@ -1813,7 +1820,12 @@ class TestOpenRevoFeatures(unittest.TestCase):
             snap = PmTableBackend.read_snapshot(str(p))
             self.assertIsNotNone(snap)
             self.assertTrue(snap["supported"])
+            self.assertEqual(snap["stapm_limit_w"], 75.0)
+            self.assertEqual(snap["stapm_w"], 55.4)
+            self.assertEqual(snap["ppt_slow_limit_w"], 75.0)
             self.assertEqual(snap["pkg_w"], 32.5)
+            self.assertEqual(snap["vdd_tdc_limit_a"], 80.0)
+            self.assertEqual(snap["vdd_edc_limit_a"], 110.0)
             self.assertEqual(snap["vddcr_soc_w"], 5.2)
             self.assertEqual(snap["vcore_avg_v"], 1.05)
             self.assertEqual(len(snap["cores"]), 16)
@@ -1822,6 +1834,9 @@ class TestOpenRevoFeatures(unittest.TestCase):
 
             summary = PmTableBackend.read_summary(str(p))
             self.assertTrue(summary["available"])
+            self.assertEqual(summary["stapm_limit_w"], 75.0)
+            self.assertEqual(summary["vdd_tdc_limit_a"], 80.0)
+            self.assertEqual(summary["vdd_edc_limit_a"], 110.0)
             self.assertEqual(summary["tccd1_c"], 66.0)
             self.assertNotIn("cores", summary)
 
@@ -1879,6 +1894,109 @@ class TestOpenRevoFeatures(unittest.TestCase):
             p = Path(td) / "jlpower.toml"
             p.write_text("[general]\nplatform_overhead_w = 24.5\nac_efficiency = 0.86\n", encoding="utf-8")
             self.assertEqual(read_wall_power_params(toml_path=p), (24.5, 0.86))
+
+    def test_thermal_guard_profile_override_and_tctl_margin(self) -> None:
+        d = Daemon(str(ROOT / "etc"))
+        d.engine.state.profile = "unlimited"
+        # unlimited sets thermal_limit_c = 102 and cpu_ppt.tctl = 95, so 95.5C overshoot must NOT trigger silent
+        with patch.object(d.engine.detect, "thermals", return_value={"cpu_Tctl": 95.5}), \
+             patch.object(d.engine, "apply") as m_apply:
+            for _ in range(4):
+                d._poll_thermal()
+        m_apply.assert_not_called()
+
+        # Explicit thermal_guard = false on a profile skips thermal protection completely
+        d.engine.cfg.profiles["unlimited"]["thermal_guard"] = False
+        with patch.object(d.engine.detect, "thermals", return_value={"cpu_Tctl": 105.0}), \
+             patch.object(d.engine, "apply") as m_apply2:
+            for _ in range(4):
+                d._poll_thermal()
+        m_apply2.assert_not_called()
+
+        # Without explicit thermal_limit_c, cpu_ppt.tctl + 5 protects against PID overshoot
+        d.engine.cfg.profiles["custom_test"] = {"cpu_ppt": {"tctl": 95}}
+        d.engine.state.profile = "custom_test"
+        with patch.object(d.engine.detect, "thermals", return_value={"cpu_Tctl": 96.0}), \
+             patch.object(d.engine, "apply") as m_apply3:
+            for _ in range(4):
+                d._poll_thermal()
+        m_apply3.assert_not_called()
+
+    def test_gpu_power_limit_d3cold_and_engine_roundtrip(self) -> None:
+        from jlpower.backends import GpuBackend
+
+        with patch.object(GpuBackend, "power_state", return_value="D3cold"):
+            st_d3 = GpuBackend.set_power_limit(150)
+            self.assertTrue(st_d3.ok and st_d3.skipped)
+
+        with patch.object(GpuBackend, "power_state", return_value="D0"), \
+             patch("jlpower.backends.shutil.which", return_value="/usr/bin/nvidia-smi"), \
+             patch("jlpower.backends.subprocess.run") as m_run:
+            m_run.side_effect = [
+                subprocess.CompletedProcess([], 0, "5.00, 200.00, 125.00\n", ""),
+                subprocess.CompletedProcess([], 0, "Power limit set\n", ""),
+            ]
+            st_pl = GpuBackend.set_power_limit(250)
+            self.assertTrue(st_pl.ok and not st_pl.skipped)
+            self.assertIn("200 W（已夹紧）", st_pl.detail)
+            self.assertEqual(m_run.call_args_list[1][0][0], ["/usr/bin/nvidia-smi", "-pl", "200"])
+
+            m_run.side_effect = [
+                subprocess.CompletedProcess([], 0, "5.00, 200.00, 125.00\n", ""),
+                subprocess.CompletedProcess([], 1, "", "Changing power management limit is not supported"),
+            ]
+            st_unsup = GpuBackend.set_power_limit(150)
+            self.assertTrue(st_unsup.ok and st_unsup.skipped)
+
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "JLPOWER_RUN": str(Path(tmp) / "run"),
+            "JLPOWER_STATE": str(Path(tmp) / "state"),
+        }):
+            eng = Engine(load_config(str(ROOT / "etc")))
+            eng.cfg.profiles["dual_test"] = {
+                "label": "双烤测试",
+                "dgpu_powerd": False,
+                "dgpu_power_limit": 150,
+                "mux": "direct",
+            }
+            with contextlib.ExitStack() as stack:
+                m_pl = stack.enter_context(
+                    patch.object(eng.gpu, "set_power_limit", return_value=Step("PL", True, "150 W"))
+                )
+                for ctx in (
+                    patch.object(eng.detect, "mux_actual", return_value="direct"),
+                    patch.object(eng.detect, "ac_online", return_value=True),
+                    patch.object(eng.ec, "set_quiet_boost", return_value=Step("Q", True, "ok")),
+                    patch.object(eng.ec, "set_perf_mode", return_value=Step("P", True, "ok")),
+                    patch.object(eng.cpu, "set_online_cores", return_value=Step("OC", True, "ok")),
+                    patch.object(eng.cpu, "set_epp", return_value=Step("E", True, "ok")),
+                    patch.object(eng.cpu, "set_boost", return_value=Step("B", True, "ok")),
+                    patch.object(eng.cpu, "set_max_mhz", return_value=Step("M", True, "ok")),
+                    patch.object(eng.cpu, "apply_ppt", return_value=Step("T", True, "ok")),
+                    patch.object(eng.cpu, "apply_co", return_value=Step("C", True, "ok")),
+                    patch.object(eng.cpu, "apply_curve_shaper", return_value=Step("CS", True, "ok")),
+                    patch.object(eng.gpu, "set_powerd", return_value=Step("P", True, "ok")),
+                    patch.object(eng.gpu, "set_ctgp", return_value=Step("X", True, "ok")),
+                    patch.object(eng.gpu, "set_clock_offsets", return_value=Step("O", True, "ok")),
+                    patch.object(eng, "_unlock_gpu", return_value=Step("U", True, "ok")),
+                    patch.object(eng, "_set_igpu_dpm", return_value=Step("I", True, "ok")),
+                    patch.object(eng, "_set_panel_power_savings", return_value=Step("A", True, "ok")),
+                    patch.object(eng, "_set_pcie_aspm", return_value=Step("ASPM", True, "ok")),
+                    patch.object(eng, "_set_wifi_power_save", return_value=Step("W", True, "ok")),
+                    patch.object(eng, "_set_vm_tuning", return_value=Step("V", True, "ok")),
+                    patch.object(eng, "_set_ksm", return_value=Step("K", True, "ok")),
+                ):
+                    stack.enter_context(ctx)
+                res = eng.apply("dual_test")
+                self.assertTrue(res["ok"])
+                self.assertTrue(eng.state.pl_modified)
+                m_pl.assert_called_once_with(150)
+
+                res2 = eng.apply("office")
+                self.assertTrue(res2["ok"])
+                self.assertFalse(eng.state.pl_modified)
+                self.assertEqual(m_pl.call_args_list[-1][0][0], None)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,12 @@ poll_ms   = 3000
 platform_overhead_w = 28.0   # 插电直流侧平台固定开销 (W)
 ac_efficiency       = 0.842  # 280W 适配器 + 主板 VRM 综合效率（可用 `sudo jlpower-powerstat --calibrate-wall 90:140 250:330 --save` 复标）
 
+# 高温看门狗：连续 N 次超过 thermal_limit_c 自动降到 thermal_action（若档位设置 cpu_ppt.tctl，实际阈值会自动至少留出 +5℃ 过冲余量）
+thermal_guard   = true
+thermal_limit_c = 98
+thermal_samples = 3
+thermal_action  = "silent"
+
 # 插拔电自动切换（其余场景一律手动）
 auto_switch = true
 on_ac       = "office"

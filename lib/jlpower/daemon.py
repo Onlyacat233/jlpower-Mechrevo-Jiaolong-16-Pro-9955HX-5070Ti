@@ -409,7 +409,18 @@ class Daemon:
         try:
             if not self.cfg.get("general.thermal_guard", True):
                 return True
-            limit = float(self.cfg.get("general.thermal_limit_c", 95))
+            pname = self.engine.state.profile or ""
+            prof = self.engine.cfg.profiles.get(pname) or {}
+            if prof.get("thermal_guard") is False:
+                self._hot_streak = 0
+                return True
+            prof_limit = prof.get("thermal_limit_c")
+            limit = float(prof_limit if prof_limit is not None else self.cfg.get("general.thermal_limit_c", 95))
+            if prof_limit is None and isinstance(prof.get("cpu_ppt"), dict):
+                tctl = prof["cpu_ppt"].get("tctl")
+                if tctl is not None:
+                    # 避免档位自身 tctl 墙与看门狗阈值同值导致 PID 过冲误切 silent
+                    limit = max(limit, float(tctl) + 5.0)
             need = int(self.cfg.get("general.thermal_samples", 3))
             action = self.cfg.get("general.thermal_action", "silent")
             t = (self.engine.detect.thermals() or {}).get("cpu_Tctl")

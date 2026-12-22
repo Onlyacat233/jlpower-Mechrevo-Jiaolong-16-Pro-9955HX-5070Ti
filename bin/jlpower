@@ -667,11 +667,15 @@ def dispatch(cli: Client, args) -> int:
             print(
                 f"SMU {snap.get('smu_version') or '—'}  表 {snap.get('pm_table_version') or '—'} ({snap.get('pm_table_size') or '—'}B)  "
                 f"PPT {snap.get('pkg_w') or '—'}/{snap.get('ppt_limit_w') or '—'}W  "
+                f"STAPM {snap.get('stapm_w') or '—'}/{snap.get('stapm_limit_w') or '—'}W  "
+                f"Slow {snap.get('ppt_slow_limit_w') or '—'}W  "
                 f"VDD {snap.get('vddcr_vdd_w') or '—'}W  SoC {snap.get('vddcr_soc_w') or '—'}W  "
                 f"Misc {snap.get('vdd_misc_w') or '—'}W  MEM {snap.get('vddio_mem_w') or '—'}W"
             )
             print(
                 f"Vcore avg={snap.get('vcore_avg_v') or '—'}V peak={snap.get('vcore_peak_v') or '—'}V  "
+                f"TDC {snap.get('vdd_tdc_a') or '—'}/{snap.get('vdd_tdc_limit_a') or '—'}A  "
+                f"EDC {snap.get('vdd_edc_a') or '—'}/{snap.get('vdd_edc_limit_a') or '—'}A  "
                 f"Tctl={snap.get('tctl_c') or '—'}/{snap.get('tctl_limit_c') or '—'}℃  "
                 f"CCD1={snap.get('tccd1_c') or '—'}℃  CCD2={snap.get('tccd2_c') or '—'}℃"
             )

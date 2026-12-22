@@ -9,11 +9,14 @@
 # cpu_epp      : performance | balance_performance | balance_power | power
 # cpu_boost    : 1 开 CPB / 0 关
 # cpu_max_mhz  : 0 = 不限制；否则写 scaling_max_freq（受 cpuinfo_max_freq 夹紧）
-# cpu_ppt      : 可选，{ stapm=W, fast=W, slow=W, tctl=℃ }，需要 ryzenadj
+# cpu_ppt      : 可选，{ stapm=W, fast=W, slow=W, tctl=℃, tdc=A }，需要 ryzenadj
 # ec_perf      : office | balanced | beast
 # ec_quiet     : 1 = 静音（风扇上限压低）/ 0 = 高能
-# dgpu_powerd  : true/false —— 控制 nvidia-powerd（Dynamic Boost 开关）
+# dgpu_powerd  : true/false —— 控制 nvidia-powerd（Dynamic Boost 开关；开启时会在 GPU 高负载下限频 CPU 并将 TGP 拉至 200W）
 # ctgp_offset  : 整数，0 = 出厂默认；越大 TGP 越高（需 nvidia-powerd 在跑）
+# dgpu_power_limit : 可选，正整数 (W) —— 通过 nvidia-smi -pl 直设功耗墙（需解锁 VBIOS 运行时功耗限制，推荐搭配 dgpu_powerd=false 均衡双烤）
+# thermal_guard   : 可选，false = 该档位跳过 daemon 高温降档看门狗
+# thermal_limit_c : 可选，覆盖该档位高温看门狗阈值 (℃)
 # dgpu_vf      : 可选表 { protect_below_mv, ramp_end_mv, offset_mhz, knots, point_deltas, cap_mhz } —— 逐点/分段 V/F 曲线 + 尾部拉平
 # mux          : direct | hybrid（省略 = 不动 MUX）
 
@@ -221,7 +224,11 @@ cpu_epp       = "performance"
 cpu_epp_floor = true
 cpu_boost     = 1
 cpu_max_mhz   = 0
-cpu_ppt       = { stapm = 160, fast = 180, slow = 170, tctl = 95 }
+# 实测 9955HX 双 CCD 小芯片在笔记本热管+水冷下 95-115W 为能效甜点 (~80-88℃)，单烤 150W 会因高热流密度撞 ~98℃ 墙；
+# 双烤受 280W 原装适配器物理上限 (~278W DC / ~330W 墙插) 约束：195W GPU 会触发 EC 将 CPU 降至 60W (TDC 80A / EDC 110A)，
+# 若需测均衡双烤（如 150W GPU + 80W CPU），可设 dgpu_powerd=false + dgpu_power_limit=150。
+cpu_ppt       = { stapm = 160, fast = 180, slow = 170, tctl = 95, tdc = 140 }
+thermal_limit_c = 102
 dgpu_powerd   = true
 ctgp_offset   = 60
 dgpu_core_offset = 350
