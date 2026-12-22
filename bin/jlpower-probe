@@ -40,8 +40,8 @@ REGS = {
     0x075C: "GPU 风扇挡位",
     0x0464: "CPU 转速高字节",
     0x0465: "CPU 转速低字节",
-    0x046B: "GPU 转速低字节",
     0x046C: "GPU 转速高字节",
+    0x046D: "GPU 转速低字节",
     0x0744: "CTGP offset",
 }
 
@@ -164,7 +164,7 @@ def discover_ec() -> dict:
                 return None
             return (hi << 8 | lo) if big else (lo << 8 | hi)
 
-        out["fan_rpm"] = {"cpu": rpm(0x0464, True), "gpu": rpm(0x046B, False)}
+        out["fan_rpm"] = {"cpu": rpm(0x0464, True), "gpu": rpm(0x046C, True)}
     return out
 
 

@@ -55,8 +55,8 @@ reg_quiet_boost = 0x0728   # 01 = 静音(风扇上限压低)，00 = 高能
 reg_cc_online   = 0x0741   # ⚠️ bit0 = 软件接管位（置 1 会屏蔽物理键，默认保持 0x80 不碰）
 reg_fan_cpu     = 0x075B   # 风扇挡位 0x00-0xC8
 reg_fan_gpu     = 0x075C
-reg_rpm_cpu     = 0x0464   # 大端 RPM
-reg_rpm_gpu     = 0x046B   # 小端 RPM
+reg_rpm_cpu     = 0x0464   # 大端 RPM (0x0464/0x0465)
+reg_rpm_gpu     = 0x046C   # 大端 RPM (0x046C/0x046D)
 
 # 物理键实际使用的三档（实测）：办公 A0 / 均衡 20 / 狂暴 30
 perf_office   = 0xA0

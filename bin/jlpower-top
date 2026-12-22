@@ -825,7 +825,7 @@ def collect(
         else:
             mode = ec_read(0x0751)
             hi, lo = ec_read(0x0464), ec_read(0x0465)
-            ghi, glo = ec_read(0x046C), ec_read(0x046B)      # GPU 是小端
+            ghi, glo = ec_read(0x046C), ec_read(0x046D)      # GPU 同为大端
             lv_c = ec_read(0x075B) if include_ec_levels else None
             lv_g = ec_read(0x075C) if include_ec_levels else None
             ec_info = {"label": EC_MODE.get(mode, "?") if mode is not None else "?"}
