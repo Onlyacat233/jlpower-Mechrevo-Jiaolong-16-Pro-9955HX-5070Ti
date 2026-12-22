@@ -1276,28 +1276,29 @@ class CpuBackend:
             return Step("CPU.co", True, "由 BIOS 管理，OS 侧不写", skipped=True)
         if not shutil.which(self.ryzenadj):
             return Step(f"CPU.co={offset}", False, "未安装 ryzenadj")
-        args: list[str] = [self.ryzenadj]
+        from .amd_smu import encode_co_core_id, smn_transaction
+        cmds: list[list[str]] = []
         if isinstance(offset, dict):
             for k, v in sorted(offset.items(), key=lambda kv: int(kv[0])):
-                enc = (int(k) << 20) | (int(v) & 0xFFFFF)
-                args.append(f"--set-coper={enc}")
+                enc = (encode_co_core_id(int(k)) << 20) | (int(v) & 0xFFFFF)
+                cmds.append([self.ryzenadj, f"--set-coper={enc}"])
         elif isinstance(offset, (list, tuple)):
             for idx, v in enumerate(offset):
-                enc = (idx << 20) | (int(v) & 0xFFFFF)
-                args.append(f"--set-coper={enc}")
+                enc = (encode_co_core_id(idx) << 20) | (int(v) & 0xFFFFF)
+                cmds.append([self.ryzenadj, f"--set-coper={enc}"])
         else:
-            args.append(f"--set-coall={int(offset)}")
-        if len(args) == 1:
+            cmds.append([self.ryzenadj, f"--set-coall={int(offset)}"])
+        if not cmds:
             return Step("CPU.co", True, "空配置", skipped=True)
-        from .amd_smu import smn_transaction
         try:
             with smn_transaction():
-                r = subprocess.run(args, capture_output=True, text=True, timeout=25)
+                for args in cmds:
+                    r = subprocess.run(args, capture_output=True, text=True, timeout=25)
+                    if r.returncode != 0:
+                        out = (r.stdout + r.stderr).strip()
+                        return Step(f"CPU.co={offset}", False, out[-300:] or f"exit {r.returncode}")
         except (OSError, subprocess.TimeoutExpired) as exc:
             return Step(f"CPU.co={offset}", False, str(exc))
-        out = (r.stdout + r.stderr).strip()
-        if r.returncode != 0:
-            return Step(f"CPU.co={offset}", False, out[-300:] or f"exit {r.returncode}")
         return Step(f"CPU.co={offset}", True, "已写 SMU（重启后失效，由 daemon 每次重放）")
 
     def apply_curve_shaper(self, cfg: dict[str, Any] | None) -> Step:
@@ -1316,7 +1317,7 @@ class CpuBackend:
             return Step("CPU.curve_shaper", False, str(exc))
 
     @staticmethod
-    def read_core_cos(cores: int = 8) -> list[int | None]:
+    def read_core_cos(cores: int = 16) -> list[int | None]:
         from .amd_smu import SmnMailbox
         mb = SmnMailbox()
         try:

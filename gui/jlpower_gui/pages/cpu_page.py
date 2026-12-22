@@ -490,7 +490,14 @@ class CpuPage(QWidget):
                 index = self.cores_combo.findData(cores)
             self.cores_combo.setCurrentIndex(index)
 
-            co = _clamp_int(_as_int(profile.get("cpu_co"), 0), -30, 0)
+            raw_co = profile.get("cpu_co")
+            if isinstance(raw_co, list) and raw_co:
+                co = _clamp_int(round(sum(int(x) for x in raw_co) / len(raw_co)), -30, 0)
+            elif isinstance(raw_co, dict) and raw_co:
+                vals = [int(v) for v in raw_co.values()]
+                co = _clamp_int(round(sum(vals) / len(vals)), -30, 0)
+            else:
+                co = _clamp_int(_as_int(raw_co, 0), -30, 0)
             self.co_spin.setValue(co)
             self.co_slider.setValue(co)
 
@@ -885,7 +892,11 @@ class CpuPage(QWidget):
         if cores != _as_int(profile.get("cpu_online_cores"), 0):
             updates["cpu_online_cores"] = cores
         co = int(self.co_spin.value())
-        if co != _as_int(profile.get("cpu_co"), 0):
+        raw_co = profile.get("cpu_co")
+        if isinstance(raw_co, (list, dict)):
+            if co != self._accepted_co:
+                updates["cpu_co"] = co
+        elif co != _as_int(raw_co, 0):
             updates["cpu_co"] = co
         shaper = self._shaper_values()
         existing = profile.get("cpu_curve_shaper")

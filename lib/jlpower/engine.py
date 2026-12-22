@@ -744,7 +744,7 @@ class Engine:
         return {"ok": st.ok, "detail": st.detail, "aux_switches": self.ec.aux_switches_status()}
 
     def smu_co(self) -> dict[str, Any]:
-        return {"ok": True, "core_co": self.cpu.read_core_cos(8)}
+        return {"ok": True, "core_co": self.cpu.read_core_cos(16)}
 
     def set_curve_shaper(self, cfg: dict[str, Any] | None) -> dict[str, Any]:
         st = self.cpu.apply_curve_shaper(cfg)
