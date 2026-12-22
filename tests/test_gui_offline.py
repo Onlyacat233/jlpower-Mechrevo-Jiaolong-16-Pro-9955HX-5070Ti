@@ -593,6 +593,53 @@ class TestGuiOffline(unittest.TestCase):
         system.ecu_off_btn.click()
         self.assertTrue(wait_until(lambda: ("SetEcUnlock", "off") in self.client.calls, 3))
 
+    def test_dashboard_ec_power_and_cpu_gpu_card(self) -> None:
+        dash = self.window.dashboard
+        self.assertEqual(dash._metrics["wall"].title_label.text(), "整机功耗")
+        self.assertEqual(dash._metrics["chips"].title_label.text(), "CPU+GPU")
+
+        # 1. 有 EC DC-IN 且独显活跃 (D0)
+        sample_d0 = {
+            "ts": 2.0,
+            "cpu": {"pkg_w": 55.2, "core_w": 35.0, "soc_w": 6.0, "freq_mhz": 4800.0},
+            "temps": {"tctl": 75.0, "tccd1": 70.0, "tccd2": 68.0},
+            "dgpu": {"state": "D0", "sleeping": False, "power_w": 150.5, "temp_c": 72.0, "clock_mhz": 2650.0},
+            "igpu": {"power_w": 0.1, "temp_c": 50.0},
+            "nvme": [],
+            "fans": {"cpu_rpm": 4500, "gpu_rpm": 4600},
+            "ec_mode": "狂暴",
+            "wall_w": 220.0,
+            "ec_power": {"dc_in_w": 245.0, "sys_w": 230.0},
+        }
+        dash._on_sample(sample_d0)
+        self.window._on_telemetry_sample(sample_d0)
+        self.assertEqual(dash._metrics["wall"].value_label.text(), "245.0")
+        self.assertIn("EC DC-IN", dash._metrics["wall"].sub_label.text())
+        self.assertIn("系统 230W", dash._metrics["wall"].sub_label.text())
+        self.assertEqual(dash._metrics["chips"].value_label.text(), "205.7")
+        self.assertEqual(dash._metrics["chips"].sub_label.text(), "CPU 55.2W + GPU 150.5W")
+        self.assertEqual(self.window.topbar.chips["wall"].text(), "245 W (DC)")
+
+        # 2. 无 EC DC-IN 且独显休眠 (D3cold) -> 回退墙插估算，GPU 记 0W
+        sample_d3 = {
+            "ts": 3.0,
+            "cpu": {"pkg_w": 20.0, "core_w": 5.0, "soc_w": 6.0, "freq_mhz": 3800.0},
+            "temps": {"tctl": 55.0, "tccd1": 48.0, "tccd2": 42.0},
+            "dgpu": {"state": "D3cold", "sleeping": True},
+            "igpu": {"power_w": 0.1, "temp_c": 50.0},
+            "nvme": [],
+            "fans": {"cpu_rpm": 2400, "gpu_rpm": 2450},
+            "ec_mode": "狂暴",
+            "wall_w": 60.0,
+        }
+        dash._on_sample(sample_d3)
+        self.window._on_telemetry_sample(sample_d3)
+        self.assertEqual(dash._metrics["wall"].value_label.text(), "60.0")
+        self.assertEqual(dash._metrics["wall"].sub_label.text(), "墙插估算")
+        self.assertEqual(dash._metrics["chips"].value_label.text(), "20.0")
+        self.assertEqual(dash._metrics["chips"].sub_label.text(), "CPU 20.0W + GPU 休眠")
+        self.assertEqual(self.window.topbar.chips["wall"].text(), "60.0 W (估)")
+
 
 if __name__ == "__main__":
     unittest.main()
