@@ -28,6 +28,14 @@ RSMU_ARG = 0x03B10A40
 MSG_GET_CO_PER_CORE = 0xD5
 MSG_SET_CURVE_SHAPER = 0xA6
 
+
+def encode_co_core_id(core_idx: int) -> int:
+    """将逻辑核心索引 (0..15) 编码为 Zen 4/5 RSMU 核心 ID: ((ccd << 8) | core_in_ccd)。"""
+    idx = int(core_idx)
+    if idx < 0:
+        raise ValueError(f"核心索引不能为负: {idx}")
+    return ((idx // 8) << 8) | (idx % 8)
+
 TIERS: dict[str, int] = {
     "min": 0,
     "minimum": 0,
@@ -176,7 +184,7 @@ class SmnMailbox:
         return rsp, out[0]
 
     def get_core_co(self, core_idx: int) -> int | None:
-        rsp, raw = self.send_rsmu(MSG_GET_CO_PER_CORE, int(core_idx) << 20)
+        rsp, raw = self.send_rsmu(MSG_GET_CO_PER_CORE, encode_co_core_id(core_idx) << 20)
         if rsp != 1:
             return None
         return struct.unpack("<i", struct.pack("<I", raw))[0]

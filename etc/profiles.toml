@@ -39,9 +39,9 @@ dgpu_core_max    = 3200
 dgpu_mem_offset  = 1500
 # 2026-12-13 实测：nvidia-open 620.85.02 + 7.3.8 下对 game 档下发 dgpu_vf 会触发 P8/25W 死锁，故 game 保留跨驱动版本的 NVML +300/+1500 稳态甜点；
 # 当前 620.73.04 + 7.3.6 下 200W VBIOS 实测 +300/+1500 可稳跑 2985MHz / ~195W (峰值 206W, 78℃)；+1500MHz(14751) 为 GDDR7 甜点
-# dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 300, cap_mhz = 3200 }
+dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 375, cap_mhz = 2947 }
 mux           = "direct"
-cpu_co        = -15   # 稳定收敛值 -15（2026-12-13：CO -20 叠加 Curve Shaper -5/-10 触发 Core 13 python3 segfault 及 BTRFS zstd 解压报错）
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 300
 igpu_dpm      = "auto"
@@ -65,11 +65,11 @@ ctgp_offset   = 60
 dgpu_core_offset = 350
 dgpu_core_max    = 3150
 dgpu_mem_offset  = 1500
-# 分段逐频点阶梯：中压 +330 -> 高压计算区 +360/+375MHz（200W VBIOS 下 1025mV 可达 ~3060-3150MHz，3150MHz 尾部拉平）
-dgpu_vf          = { protect_below_mv = 650, knots = [[650, 0], [750, 330], [880, 360], [950, 375], [1050, 375]], cap_mhz = 3150 }
+# 2026-12-23 实测：+375 MHz 抬升并在 3090 MHz 尾部拉平（约 980mV 平顶，兼顾高频算力与零 Xid 稳定性）
+dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 375, cap_mhz = 3090 }
 dgpu_lock_in_hybrid = true
 mux           = "direct"
-cpu_co        = -15   # 稳定收敛值 -15（2026-12-13：CO -20 叠加 Curve Shaper -5/-10 触发 Core 13 python3 segfault 及 BTRFS zstd 解压报错）
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 300
 igpu_dpm      = "auto"
@@ -89,7 +89,7 @@ cpu_max_mhz   = 0
 dgpu_powerd   = true
 ctgp_offset   = 0
 # mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
-cpu_co        = -15   # 稳定收敛值 -15（2026-12-13：CO -20 叠加 Curve Shaper -5/-10 触发 Core 13 python3 segfault 及 BTRFS zstd 解压报错）
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 240
 igpu_dpm      = "auto"
@@ -113,7 +113,7 @@ cpu_ppt       = { stapm = 25, fast = 32, slow = 28, tctl = 78 }
 dgpu_powerd   = false
 ctgp_offset   = 0
 # mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
-cpu_co        = -15   # 稳定收敛值 -15（2026-12-13：CO -20 叠加 Curve Shaper -5/-10 触发 Core 13 python3 segfault 及 BTRFS zstd 解压报错）
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 60
 dgpu_core_max = 1200
@@ -137,7 +137,7 @@ cpu_ppt       = { stapm = 25, fast = 35, slow = 30, tctl = 80 }
 dgpu_powerd   = false
 ctgp_offset   = 0
 # mux 意图已移除：混合模式在本机启动不稳（见 docs/02）
-cpu_co        = -15   # 稳定收敛值 -15（2026-12-13：CO -20 叠加 Curve Shaper -5/-10 触发 Core 13 python3 segfault 及 BTRFS zstd 解压报错）
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 60
 dgpu_core_max = 1200
@@ -159,7 +159,7 @@ cpu_boost     = 1
 cpu_max_mhz   = 3000
 dgpu_powerd   = true
 ctgp_offset   = 0
-cpu_co        = -15   # 稳定收敛值 -15（2026-12-13：CO -20 叠加 Curve Shaper -5/-10 触发 Core 13 python3 segfault 及 BTRFS zstd 解压报错）
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 240
 dgpu_core_max = 1200
@@ -184,7 +184,7 @@ ctgp_offset   = 0
 dgpu_core_offset = 0
 dgpu_core_max = 1200
 dgpu_mem_max  = 810
-cpu_co        = -15
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 240
 igpu_dpm      = "low"
@@ -206,7 +206,7 @@ dgpu_powerd   = false
 ctgp_offset   = 0
 dgpu_core_offset = 0
 dgpu_core_max = 1950
-cpu_co        = -15
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 240
 igpu_dpm      = "auto"
@@ -231,10 +231,11 @@ cpu_ppt       = { stapm = 160, fast = 180, slow = 170, tctl = 95, tdc = 140 }
 thermal_limit_c = 102
 dgpu_powerd   = true
 ctgp_offset   = 60
-dgpu_core_offset = 350
-dgpu_core_max    = 0
+dgpu_core_offset = 375
+dgpu_core_max    = 3090
 dgpu_mem_offset  = 1500
-cpu_co        = -15
+dgpu_vf          = { protect_below_mv = 650, ramp_end_mv = 750, offset_mhz = 375, cap_mhz = 3090 }
+cpu_co        = [-16, -18, -16, -18, -20, -18, -22, -22, -24, -22, -20, -22, -24, -14, -25, -25]
 cpu_curve_shaper = { min = 0, low = 0, med = 0, high = 0, max = 0 }
 refresh_hz    = 300
 igpu_dpm      = "auto"
