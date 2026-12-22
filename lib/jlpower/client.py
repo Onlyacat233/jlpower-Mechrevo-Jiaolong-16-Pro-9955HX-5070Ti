@@ -123,6 +123,9 @@ class Client:
     def set_curve_shaper(self, spec: str) -> dict[str, Any]:
         return self.call("SetCurveShaper", spec)
 
+    def set_ec_unlock(self, spec: str) -> dict[str, Any]:
+        return self.call("SetEcUnlock", spec)
+
     def on_signal(self, name: str, cb) -> int:
         return self.proxy.connect(f"g-signal", self._wrap(name, cb))
 

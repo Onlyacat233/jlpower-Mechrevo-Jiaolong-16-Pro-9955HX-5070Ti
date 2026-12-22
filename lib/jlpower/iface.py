@@ -67,6 +67,10 @@ XML = f"""<node>
       <arg type="s" direction="in"  name="spec"/>
       <arg type="s" direction="out" name="json"/>
     </method>
+    <method name="SetEcUnlock">
+      <arg type="s" direction="in"  name="spec"/>
+      <arg type="s" direction="out" name="json"/>
+    </method>
     <signal name="ProfileChanged">
       <arg type="s" name="json"/>
     </signal>
