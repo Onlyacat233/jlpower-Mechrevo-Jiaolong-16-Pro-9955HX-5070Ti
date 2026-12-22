@@ -2030,5 +2030,85 @@ class TestOpenRevoFeatures(unittest.TestCase):
         self.assertEqual(res["fan"]["rpm_gpu"], 3291)
 
 
+class TestEcAdvancedFeatures(unittest.TestCase):
+    def _make_ec(self) -> ECBackend:
+        cfg = Config({"ec": {"enabled": True}}, {})
+        ec = ECBackend(cfg)
+        ec._available = True
+        return ec
+
+    def test_read_dc_power(self):
+        ec = self._make_ec()
+        regs = {0x0700: 0x00, 0x0701: 0x66, 0x0702: 0x00, 0x0703: 0x5C, 0x0448: 200, 0x0449: 47}
+        with patch.object(ec, "wmi_read_reg", side_effect=lambda a: (True, regs[a])):
+            res = ec.read_dc_power()
+        self.assertTrue(res["available"])
+        self.assertEqual(res["dc_in_w"], 102)
+        self.assertEqual(res["sys_w"], 92)
+        self.assertEqual(res["adapter_v"], 20.0)
+        self.assertEqual(res["adapter_a"], 4.7)
+
+    def test_ec_unlock_bitmasks_never_touch_0741(self):
+        ec = self._make_ec()
+        mem = {0x09EE: 0x04}  # preserve bit2
+        writes = []
+
+        def fake_read(a):
+            return True, mem.get(a, 0)
+
+        def fake_write(a, v):
+            writes.append((a, v))
+            mem[a] = v
+            return Step(f"0x{a:04X}", True, "ok")
+
+        with patch.object(ec, "wmi_read_reg", side_effect=fake_read), \
+             patch.object(ec, "wmi_write_reg", side_effect=fake_write):
+            st1 = ec.set_ec_unlock(True, False)
+            self.assertTrue(st1.ok)
+            self.assertEqual(mem[0x09EE], 0x24)
+            st2 = ec.set_ec_unlock(True, True)
+            self.assertTrue(st2.ok)
+            self.assertEqual(mem[0x09EE], 0x25)
+            st3 = ec.set_ec_unlock(False, False)
+            self.assertTrue(st3.ok)
+            self.assertEqual(mem[0x09EE], 0x04)
+        self.assertTrue(all(a == 0x09EE for a, _ in writes))
+
+    def test_gpu_ec_offset_and_kbd_ec_fallback(self):
+        ec = self._make_ec()
+        mem = {0x0743: 0x07, 0x0767: 0x00, 0x078C: 0x00}
+
+        def fake_read(a):
+            return True, mem.get(a, 0)
+
+        def fake_write(a, v):
+            mem[a] = v
+            return Step(f"0x{a:04X}", True, "ok")
+
+        with patch.object(ec, "wmi_read_reg", side_effect=fake_read), \
+             patch.object(ec, "wmi_write_reg", side_effect=fake_write):
+            st_g = ec.set_gpu_ec_offset(ctgp=60, db=30)
+            self.assertTrue(st_g.ok)
+            self.assertEqual(mem[0x0744], 60)
+            self.assertEqual(mem[0x0746], 30)
+
+            st_k = ec.set_kbd_ec(brightness=3, rgb=[255, 0, 128])
+            self.assertTrue(st_k.ok)
+            self.assertEqual(mem[0x0769], 50)
+            self.assertEqual(mem[0x076A], 0)
+            self.assertEqual(mem[0x076B], 25)
+            self.assertEqual(mem[0x0767] & 0x20, 0x20)
+            self.assertEqual((mem[0x078C] >> 5) & 0x07, 3)
+
+    def test_top_read_hud_power(self):
+        mod = TestTopPower._load_top_mod()
+        with patch.object(mod.os, "stat") as m_stat, \
+             patch.object(mod.time, "time", return_value=100.0), \
+             patch.object(mod, "rd", return_value="DC_IN=102 SYS=92 V=20.0 A=4.7\n"):
+            m_stat.return_value.st_mtime = 99.0
+            res = mod._read_hud_power()
+        self.assertEqual(res, {"dc_in_w": 102, "sys_w": 92, "adapter_v": 20.0, "adapter_a": 4.7})
+
+
 if __name__ == "__main__":
     unittest.main()

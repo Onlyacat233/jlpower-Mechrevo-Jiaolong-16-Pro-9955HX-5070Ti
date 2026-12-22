@@ -291,6 +291,7 @@ class Engine:
         steps = [
             self.cpu.set_online_cores(0),
             self.ec.set_quiet_boost(0),
+            self.ec.set_ec_unlock(False, False),
             self.ec.set_perf_mode("balanced", force=True),
             self.cpu.set_epp("balance_performance"),
             self.cpu.set_boost(True),
@@ -662,7 +663,9 @@ class Engine:
             "ec": {"available": self.ec.available, "error": self.ec.error,
                    "mode": self.ec.current_mode() if self.ec.available else None,
                    "perf_owner": self.ec.perf_owner},
-            "kbd": KbdBackend.status(),
+            "kbd": (KbdBackend.status() if KbdBackend.status().get("available") else self.ec.kbd_ec_status()),
+            "ec_power": self.ec.read_dc_power(),
+            "ec_unlock": self.ec.ec_unlock_status(),
             "pmtable": PmTableBackend.read_summary(),
             "battery_limit": self.ec.battery_limit_status(),
             "aux_switches": self.ec.aux_switches_status(),
@@ -682,8 +685,36 @@ class Engine:
             "general.on_battery", "battery")
 
     def set_kbd(self, brightness: int | None = None, rgb: list[int] | None = None) -> dict[str, Any]:
-        st = KbdBackend.set_backlight(brightness, rgb)
-        return {"ok": st.ok, "detail": st.detail, "kbd": KbdBackend.status()}
+        if KbdBackend.status().get("available"):
+            st = KbdBackend.set_backlight(brightness, rgb)
+            return {"ok": st.ok, "detail": st.detail, "kbd": KbdBackend.status()}
+        st = self.ec.set_kbd_ec(brightness, rgb)
+        return {"ok": st.ok, "detail": st.detail, "kbd": self.ec.kbd_ec_status()}
+
+    def set_ec_unlock(self, spec: str = "status") -> dict[str, Any]:
+        tokens = [t.strip() for t in str(spec or "status").split() if t.strip()]
+        cmd = tokens[0].lower() if tokens else "status"
+        if cmd == "status":
+            return {"ok": True, "ec_unlock": self.ec.ec_unlock_status()}
+        if cmd == "on":
+            st = self.ec.set_ec_unlock(True, False)
+            return {"ok": st.ok, "detail": st.detail, "ec_unlock": self.ec.ec_unlock_status()}
+        if cmd == "full":
+            st = self.ec.set_ec_unlock(True, True)
+            return {"ok": st.ok, "detail": st.detail, "ec_unlock": self.ec.ec_unlock_status()}
+        if cmd == "off":
+            st = self.ec.set_ec_unlock(False, False)
+            return {"ok": st.ok, "detail": st.detail, "ec_unlock": self.ec.ec_unlock_status()}
+        if cmd == "gpu":
+            ctgp = db = None
+            for tok in tokens[1:]:
+                if tok.startswith("ctgp="):
+                    ctgp = int(tok.split("=", 1)[1])
+                elif tok.startswith("db="):
+                    db = int(tok.split("=", 1)[1])
+            st = self.ec.set_gpu_ec_offset(ctgp=ctgp, db=db)
+            return {"ok": st.ok, "detail": st.detail, "ec_unlock": self.ec.ec_unlock_status()}
+        return {"ok": False, "detail": f"未知子命令: {cmd}", "ec_unlock": self.ec.ec_unlock_status()}
 
     def set_battery_limit(self, pct: int) -> dict[str, Any]:
         st = self.ec.set_battery_limit(pct)

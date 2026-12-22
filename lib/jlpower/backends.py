@@ -115,6 +115,28 @@ class ECBackend:
     REG_BAT_LIMIT_DN = 0x07D0
     REG_FAN_LATCH = 0x07C6
     REG_RAMFAN_CTRL = 0x0F5F
+    REG_DC_IN_HI = 0x0700
+    REG_DC_IN_LO = 0x0701
+    REG_SYS_W_HI = 0x0702
+    REG_SYS_W_LO = 0x0703
+    REG_ADP_V = 0x0448
+    REG_ADP_A = 0x0449
+    REG_EC_UNLOCK = 0x09EE
+    BIT_EC_UNLOCK_SMU = 0x20
+    BIT_EC_UNLOCK_GPB2 = 0x01
+    REG_CTGP_CTRL = 0x0743
+    REG_CTGP_OFFSET = 0x0744
+    REG_TPP_OFFSET = 0x0745
+    REG_DB_OFFSET = 0x0746
+    REG_GPU_CTGP_CUR = 0x09EA
+    REG_GPU_TPP_CUR = 0x09EB
+    REG_GPU_DB_CUR = 0x09EC
+    REG_SUPPORT_2 = 0x0766
+    REG_RGB_TRIGGER = 0x0767
+    REG_RGB_R = 0x0769
+    REG_RGB_G = 0x076A
+    REG_RGB_B = 0x076B
+    REG_KBD_STATUS = 0x078C
     AUX_SWITCHES = {
         "fn_lock": REG_FN_LOCK,
         "camera_cutoff": REG_CAMERA_CUTOFF,
@@ -380,6 +402,167 @@ class ECBackend:
         ok_g, gate_v = self.read_reg(self.REG_BAT_GATE)
         gate_s = f" gate=0x{int(gate_v):02X}" if ok_g else ""
         return Step(name, s2.ok, f"0x07B9={pct}%{gate_s}")
+
+    def read_dc_power(self) -> dict[str, Any]:
+        """读取 EC 硬件 DC-IN 功率计（0x0700..0x0703 / 0x0448 / 0x0449）。"""
+        if not self.enabled or not self.available:
+            return {"available": False}
+        vals: dict[int, int] = {}
+        for addr in (
+            self.REG_DC_IN_HI,
+            self.REG_DC_IN_LO,
+            self.REG_SYS_W_HI,
+            self.REG_SYS_W_LO,
+            self.REG_ADP_V,
+            self.REG_ADP_A,
+        ):
+            ok, v = self.wmi_read_reg(addr)
+            if not ok:
+                return {"available": False}
+            vals[addr] = int(v) & 0xFF
+        return {
+            "available": True,
+            "dc_in_w": (vals[self.REG_DC_IN_HI] << 8) | vals[self.REG_DC_IN_LO],
+            "sys_w": (vals[self.REG_SYS_W_HI] << 8) | vals[self.REG_SYS_W_LO],
+            "adapter_v": round(vals[self.REG_ADP_V] / 10.0, 1),
+            "adapter_a": round(vals[self.REG_ADP_A] / 10.0, 1),
+        }
+
+    def ec_unlock_status(self) -> dict[str, Any]:
+        """读取 0x09EE 解锁位、0x0741、GPU cTGP/DB 偏置与 DC-IN 功率计。"""
+        if not self.enabled or not self.available:
+            return {"available": False}
+        ok9, v9 = self.wmi_read_reg(self.REG_EC_UNLOCK)
+        ok41, v41 = self.wmi_read_reg(self.REG_AP_OEM)
+        if not ok9:
+            return {"available": False}
+        raw9 = int(v9) & 0xFF
+        raw41 = (int(v41) & 0xFF) if ok41 else None
+        gpu_regs: dict[str, int | None] = {}
+        for key, addr in (
+            ("ctgp_ctrl", self.REG_CTGP_CTRL),
+            ("ctgp_offset", self.REG_CTGP_OFFSET),
+            ("db_offset", self.REG_DB_OFFSET),
+            ("gpu_ctgp_cur", self.REG_GPU_CTGP_CUR),
+            ("gpu_db_cur", self.REG_GPU_DB_CUR),
+        ):
+            ok, val = self.wmi_read_reg(addr)
+            gpu_regs[key] = (int(val) & 0xFF) if ok else None
+        return {
+            "available": True,
+            "raw": raw9,
+            "smu_disabled": bool(raw9 & self.BIT_EC_UNLOCK_SMU),
+            "gpb2_disabled": bool(raw9 & self.BIT_EC_UNLOCK_GPB2),
+            "reg_0741": raw41,
+            "gpu": gpu_regs,
+            "dc_power": self.read_dc_power(),
+        }
+
+    def set_ec_unlock(self, smu_disable: bool, gpb2_disable: bool = False) -> Step:
+        """设置 0x09EE bit5(禁用EC->SMU限制)/bit0(跳过GPB2)，不触碰 0x0741。"""
+        name = f"EC.unlock(smu={int(smu_disable)},gpb2={int(gpb2_disable)})"
+        if not self.enabled:
+            return Step(name, True, "已禁用", skipped=True)
+        if not self.available:
+            return Step(name, False, self._err)
+        ok, cur = self.wmi_read_reg(self.REG_EC_UNLOCK)
+        if not ok:
+            return Step(name, False, f"读 0x09EE 失败: {cur}")
+        nxt = int(cur) & ~(self.BIT_EC_UNLOCK_SMU | self.BIT_EC_UNLOCK_GPB2)
+        if smu_disable:
+            nxt |= self.BIT_EC_UNLOCK_SMU
+        if gpb2_disable:
+            nxt |= self.BIT_EC_UNLOCK_GPB2
+        st = self.wmi_write_reg(self.REG_EC_UNLOCK, nxt)
+        return Step(name, st.ok, f"0x09EE=0x{nxt:02X}" if st.ok else st.detail)
+
+    def set_gpu_ec_offset(self, ctgp: int | None = None, db: int | None = None) -> Step:
+        """设置 EC GPU cTGP/Dynamic Boost 偏置（0x0743..0x0746）。"""
+        name = "EC.gpu_offset"
+        if not self.enabled:
+            return Step(name, True, "已禁用", skipped=True)
+        if not self.available:
+            return Step(name, False, self._err)
+        ok_c, cur_c = self.wmi_read_reg(self.REG_CTGP_CTRL)
+        ctrl = (int(cur_c) & 0xFF) if ok_c else 0x07
+        parts: list[str] = []
+        if ctgp is not None:
+            cv = clamp(int(ctgp), 0, 100)
+            st = self.wmi_write_reg(self.REG_CTGP_OFFSET, cv)
+            if not st.ok:
+                return Step(name, False, st.detail)
+            ctrl |= 0x04
+            parts.append(f"ctgp={cv}W")
+        if db is not None:
+            dv = clamp(int(db), 0, 50)
+            st = self.wmi_write_reg(self.REG_DB_OFFSET, dv)
+            if not st.ok:
+                return Step(name, False, st.detail)
+            ctrl |= 0x03
+            parts.append(f"db={dv}W")
+        if parts:
+            st_c = self.wmi_write_reg(self.REG_CTGP_CTRL, ctrl)
+            if not st_c.ok:
+                return Step(name, False, st_c.detail)
+        return Step(name, True, " ".join(parts) if parts else "无变更")
+
+    def kbd_ec_status(self) -> dict[str, Any]:
+        """当无 sysfs LED 节点时，直接从 EC 读取键盘 RGB 与亮度状态。"""
+        if not self.enabled or not self.available:
+            return {"available": False}
+        ok_s, sup2 = self.wmi_read_reg(self.REG_SUPPORT_2)
+        if not ok_s or not (int(sup2) & 0x04):
+            return {"available": False}
+        rgb: list[int] = []
+        for addr in (self.REG_RGB_R, self.REG_RGB_G, self.REG_RGB_B):
+            ok, v = self.wmi_read_reg(addr)
+            if not ok:
+                return {"available": False}
+            rgb.append(int(v) & 0xFF)
+        ok_k, kst = self.wmi_read_reg(self.REG_KBD_STATUS)
+        kval = (int(kst) & 0xFF) if ok_k else 0
+        bright = 0 if (kval & 0x02) else ((kval >> 5) & 0x07)
+        return {
+            "available": True,
+            "source": "ec",
+            "brightness": clamp(bright, 0, 4),
+            "max_brightness": 4,
+            "rgb": rgb,
+            "max_intensity": [50, 50, 50],
+        }
+
+    def set_kbd_ec(self, brightness: int | None = None, rgb: list[int] | tuple[int, int, int] | None = None) -> Step:
+        """经 EC 直接设置键盘 RGB（0..50 原生或 0..255 自动缩放）与亮度（0..4）。"""
+        name = "EC.kbd_backlight"
+        if not self.enabled:
+            return Step(name, True, "已禁用", skipped=True)
+        if not self.available:
+            return Step(name, False, self._err)
+        parts: list[str] = []
+        if rgb is not None and len(rgb) >= 3:
+            raw = [clamp(int(c), 0, 255) for c in rgb[:3]]
+            vals = [clamp(round(c * 50 / 255.0), 0, 50) for c in raw] if any(c > 50 for c in raw) else raw
+            for addr, v in zip((self.REG_RGB_R, self.REG_RGB_G, self.REG_RGB_B), vals):
+                st = self.wmi_write_reg(addr, v)
+                if not st.ok:
+                    return Step(name, False, st.detail)
+            ok_t, cur_t = self.wmi_read_reg(self.REG_RGB_TRIGGER)
+            trig = ((int(cur_t) & 0xFF) if ok_t else 0) | 0x20
+            st_t = self.wmi_write_reg(self.REG_RGB_TRIGGER, trig)
+            if not st_t.ok:
+                return Step(name, False, st_t.detail)
+            parts.append(f"rgb={vals[0]},{vals[1]},{vals[2]}")
+        if brightness is not None:
+            b = clamp(int(brightness), 0, 4)
+            ok_k, cur_k = self.wmi_read_reg(self.REG_KBD_STATUS)
+            kval = ((int(cur_k) & 0x0D) if ok_k else 0) | ((b & 0x07) << 5) | 0x10
+            if b == 0:
+                kval |= 0x02
+            st_k = self.wmi_write_reg(self.REG_KBD_STATUS, kval)
+            if not st_k.ok:
+                return Step(name, False, st_k.detail)
+            parts.append(f"brightness={b}")
+        return Step(name, True, " ".join(parts) if parts else "无变更")
 
     def aux_switches_status(self) -> dict[str, bool | None]:
         """读取 EC 辅助开关（fn_lock / camera_cutoff / ac_recovery）。"""

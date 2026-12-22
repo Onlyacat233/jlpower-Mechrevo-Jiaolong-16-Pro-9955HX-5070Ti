@@ -543,6 +543,37 @@ def _read_hud_ec(max_age: float = 8.0) -> tuple[str, dict] | None:
     return ec_label, fan
 
 
+def _read_hud_power(max_age: float = 8.0, now_w: float | None = None) -> dict | None:
+    """优先复用 jlpowerd 每 3s 写入的 /run/jlpower/hud_power.txt。"""
+    p = f"{RUN_DIR}/hud_power.txt"
+    try:
+        cur_t = time.time() if now_w is None else now_w
+        if cur_t - os.stat(p).st_mtime > max_age:
+            return None
+    except OSError:
+        return None
+    txt = rd(p)
+    if not txt:
+        return None
+    out: dict[str, float | int] = {}
+    for tok in txt.split():
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        try:
+            out[k] = int(v) if k in ("DC_IN", "SYS") else float(v)
+        except ValueError:
+            pass
+    if "DC_IN" not in out:
+        return None
+    return {
+        "dc_in_w": out["DC_IN"],
+        "sys_w": out.get("SYS"),
+        "adapter_v": out.get("V"),
+        "adapter_a": out.get("A"),
+    }
+
+
 def _read_profile() -> str:
     p = f"{RUN_DIR}/state.json"
     try:
@@ -945,6 +976,7 @@ def collect(
             "dgpu": dg, "igpu": igpu, "igpu_busy": igpu_busy, "igpu_sclk": igpu_sclk,
             "bat": bat, "temps": temps, "fan": fan,
             "ec": ec_info,
+            "ec_power": _read_hud_power(now_w=now),
             "nvme": nvme, "mem": mem, "io": io, "net": net,
             "wifi": wifi, "backlight": backlight,
             "profile": pf, "mux": mux, "total": total,
@@ -1188,7 +1220,12 @@ def _sec_gpu(scr, y, x, w, s, hist) -> int:
 
 def _sec_total(scr, y, x, w, s, hist) -> int:
     _box(scr, y, x, 3, w, "整机")
-    src = "电池实测" if s["src"] == "battery" else "分量估算"
+    ecp = s.get("ec_power") or {}
+    if s["src"] != "battery" and ecp.get("dc_in_w") is not None:
+        dc_w = ecp["dc_in_w"]
+        src = f"EC DC-IN {dc_w}W ({round(dc_w / 280 * 100)}%)"
+    else:
+        src = "电池实测" if s["src"] == "battery" else "分量估算"
     igpu = f" · 核显 {f(s.get('igpu'),2,'W')}" if s.get("igpu") is not None and w >= 42 else ""
     h_tot = hist["total"]
     _row(scr, y + 1, x, w,
@@ -1658,8 +1695,10 @@ def main() -> int:
               f"占用 {f(dg.get('util'),0,'%')}   "
               f"{int(dg.get('clock') or 0)}/{int(dg.get('mem') or 0)} MHz   {f(dg.get('temp'),1,'℃')}")
         print(f"核显      {f(s['igpu'],3,' W')}")
+        ecp = s.get("ec_power") or {}
+        dc_txt = f"  EC DC-IN {ecp['dc_in_w']}W (系统 {ecp.get('sys_w')}W)" if ecp.get("dc_in_w") is not None else ""
         print(f"整机      {f(s['total'],1,' W')}  "
-              f"（{'电池实测' if s['src']=='battery' else '墙插估算'}）")
+              f"（{'电池实测' if s['src']=='battery' else '墙插估算'}{dc_txt}）")
         print(f"温度      Tctl {f(t.get('tctl'),1)}  Tccd1 {f(t.get('tccd1'),1)}  "
               f"Tccd2 {f(t.get('tccd2'),1)} ℃")
         c_rpm, g_rpm = _fan_val(fan.get("rpm")), _fan_val(fan.get("rpm_gpu"))

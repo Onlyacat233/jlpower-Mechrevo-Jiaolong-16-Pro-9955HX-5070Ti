@@ -98,10 +98,19 @@ class Daemon:
             )
             rdir = run_dir(self.cfg)
             rdir.mkdir(parents=True, exist_ok=True)
-            for fname, content in (
+            files = [
                 ("hud_mode.txt", f"{profile} [{ec_tag}] KSM:{ksm_tag}\n"),
                 ("hud_fan.txt", f"{fan_txt}\n"),
-            ):
+            ]
+            if self.engine.ec.available:
+                dcp = self.engine.ec.read_dc_power()
+                if dcp.get("available"):
+                    files.append((
+                        "hud_power.txt",
+                        f"DC_IN={dcp['dc_in_w']} SYS={dcp['sys_w']} "
+                        f"V={dcp['adapter_v']} A={dcp['adapter_a']}\n",
+                    ))
+            for fname, content in files:
                 tmp = rdir / f".{fname}.tmp"
                 tmp.write_text(content, encoding="utf-8")
                 os.chmod(tmp, 0o644)
@@ -197,6 +206,8 @@ class Daemon:
             raw = str(args[0]).strip()
             cfg = None if raw in ("", "clear", "null") else json.loads(raw)
             return json.dumps(self.engine.set_curve_shaper(cfg), ensure_ascii=False)
+        if method == "SetEcUnlock":
+            return json.dumps(self.engine.set_ec_unlock(str(args[0])), ensure_ascii=False)
         if method == "GetMux":
             return json.dumps({"ok": True, "mux": self.engine.detect.mux_actual()},
                               ensure_ascii=False)

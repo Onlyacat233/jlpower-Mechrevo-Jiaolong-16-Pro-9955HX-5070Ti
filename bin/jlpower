@@ -110,9 +110,15 @@ def print_status(st: dict, as_json: bool) -> None:
     mode = ec.get("mode") or {}
     owner = "物理键" if ec.get("perf_owner") == "key" else "软件"
     if mode:
-        print(f"EC       {_fmt_ec_mode(mode)}   性能档归属：{owner}")
+        ul = st.get("ec_unlock") or {}
+        ul_tag = "  [解锁:SMU]" if ul.get("smu_disabled") else ""
+        print(f"EC       {_fmt_ec_mode(mode)}   性能档归属：{owner}{ul_tag}")
     else:
         print(f"EC       {'可用' if ec.get('available') else '不可用: ' + str(ec.get('error'))}")
+    ecp = st.get("ec_power") or {}
+    if ecp.get("available"):
+        print(f"DC-IN    {ecp.get('dc_in_w')}W (系统 {ecp.get('sys_w')}W · "
+              f"{ecp.get('adapter_v')}V/{ecp.get('adapter_a')}A)")
     print(f"ctgp     {st.get('ctgp_path') or '无 sysfs 通道'}")
     kbd = st.get("kbd") or {}
     if kbd.get("available"):
@@ -523,6 +529,21 @@ def main(argv: list[str] | None = None) -> int:
     p_sw.add_argument("name", nargs="?", default="status", help="fn_lock | camera_cutoff | ac_recovery | status")
     p_sw.add_argument("state", nargs="?", default="", help="on | off")
 
+    p_ecu = sub.add_parser(
+        "ec-unlock",
+        help="EC 工程解锁开关 <status|on|full|off|gpu ...>",
+        description=(
+            "控制 EC 0x09EE 工程解锁位（不触碰 0x0741，保留物理性能键）：\n"
+            "  jlpower ec-unlock status                 查看 0x09EE / DC-IN 功率计 / GPU 偏置\n"
+            "  jlpower ec-unlock on                     置位 0x09EE bit5（解除限制一 85℃ 与限制二步降）\n"
+            "  jlpower ec-unlock full                   同时置位 bit5+bit0（含 EC GPB2；注意 280W 电源余量）\n"
+            "  jlpower ec-unlock off                    恢复原厂 EC 接管\n"
+            "  jlpower ec-unlock gpu [ctgp=N] [db=N]    调整 EC GPU cTGP/Dynamic Boost 偏置"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_ecu.add_argument("args", nargs="*", default=["status"], help="status | on | full | off | gpu [ctgp=N] [db=N]")
+
     p_smu = sub.add_parser(
         "smu",
         help="AMD SMU: co | pmt | cores | shaper <min|low|med|high|max|clear> [lo] [med] [hi]",
@@ -645,6 +666,10 @@ def dispatch(cli: Client, args) -> int:
             print("用法: jlpower switch <fn_lock|camera_cutoff|ac_recovery|status> <on|off>", file=sys.stderr)
             return 2
         res = cli.set_aux_switch(f"{args.name}:{args.state.lower()}")
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "ec-unlock":
+        res = cli.set_ec_unlock(" ".join(args.args or ["status"]))
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
     if args.cmd == "smu":
