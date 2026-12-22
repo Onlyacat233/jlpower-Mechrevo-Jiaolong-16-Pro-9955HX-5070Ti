@@ -1,219 +1,196 @@
-# jlpower —— 蛟龙16 Pro 场景化功耗控制
+# jiaolong-power (`jlpower`)
 
-给 **MECHREVO 蛟龙16 Pro（X6xR55xK / Ryzen 9 9955HX / RTX 5070 Ti Laptop）** 做的一套
-Linux（Arch + KDE Plasma 6）功耗控制：按场景切功耗档，插拔电自动切，游戏手动一键切，
-显卡模式（独显直连 / 混合）可在命令行里切并重启生效，另附 CPU 降压（Curve Optimizer）调优脚手架。
+面向 **机械革命 蛟龙 16 Pro 2025（MECHREVO X6xR55xK / Ryzen 9 9955HX / RTX 5070 Ti Laptop，同方模具）** 的 Linux（Arch Linux + KDE Plasma 6）功耗与硬件控制套件。
 
-> 这台机器的关键事实：BIOS 里能切 MUX，但**没有**任何 Linux 驱动能替你切风扇/性能档/
-> 显卡模式。所以本项目的本质是：**用 EC 寄存器 + EFI 变量 + amd-pstate + ryzenadj，
-> 把 Windows「控制中心」能做的那部分在 Linux 上重做一遍。**
+这个项目的目标很单纯：在 Linux 下接管原本只有 Windows 控制中心才能做的功能，同时**尽量保留机身原有硬件逻辑**——不抢物理性能按键，不盲写未知 EC 地址，把每一项改动做到可查、可测、可一键回退。
+
+> **硬件与安全提示**
+>
+> 本仓库默认启用 DMI 机型校验（`/etc/jlpower/jlpower.toml` 中的 `[hardware] enforce = true`），非目标机型会自动拒绝启动。
+> 如需移植到其它同方/Uniwill 模具，请先核对自己的 DSDT、`EC` 地址与 EFI `OemMagicVariable` 偏移，切勿直接套用他人寄存器或 MUX 快照。
 
 ---
 
-## 它到底改什么、不改什么
+## 功能概览
 
-| 改 | 怎么改 | 备注 |
+| 模块 | 实现通道 | 说明 |
 |---|---|---|
-| EC 性能档（办公/均衡/狂暴）+ 静音位 | ACPI `ECRR/ECRW` 写 EC RAM | 需要 `acpi_call` |
-| CPU EPP / boost / 频率上限 | `amd-pstate-epp` sysfs | 原生通道，最安全 |
-| CPU PPT / Tctl 温度墙 / CO 降压 | `ryzenadj` → SMU | 需要 AUR 包，可失败 |
-| dGPU Dynamic Boost / cTGP | `nvidia-powerd` + `ctgp_offset`（或 EC 0x0744） | 需标定 |
-| 独显直连 / 混合（MUX） | 写 EFI 变量 `OemMagicVariable` | **必须重启** |
-
-**明确不改**（按你的要求）：屏幕刷新率、亮度、充电阈值、蓝牙、键盘灯、外设供电。
+| **EC 性能档与风扇控制** | `acpi_call`（`\_SB.INOU.ECRR/ECRW` + WMI `\_SB.AMW0.WMBC`） | 读取物理键状态（`0x0751`），通过 `0x0751 bit6` + `0x1804/0x1809` 下发软件温控风扇曲线（支持水冷低温停转），不置位 `0x0741 bit0`，按物理键即刻交还 EC 控制 |
+| **CPU 调度与 SMU 调压** | `amd-pstate-epp` sysfs + `ryzenadj` + 自研 `SmnMailbox` | 控制核上线数、EPP、Boost、最高频、PPT/TDC/Tctl、Curve Optimizer 与 Zen 5 Curve Shaper（`0xA6`） |
+| **SMU 遥测内核模块** | 内建 [`tools/ryzen-pmtable-dkms`](tools/ryzen-pmtable-dkms/) | 串口锁定 RSMU 邮箱并定时刷新 Fire Range `0x00621202` PM Table 到 `/sys/kernel/ryzen_pmtable/` 与 `hwmon` |
+| **定制版 Uniwill 驱动** | 内建 [`tools/uniwill-laptop-dkms`](tools/uniwill-laptop-dkms/) | 为 `X6xR55xK` 拆分独立描述符：默认 `enable_manual_ctrl=0` 保留物理键，原生暴露 `ctgp_offset`、`BAT0/charge_types`（`0x07A6`）与 RGB 键盘背光 |
+| **dGPU 功耗、V/F 与休眠** | `nvidia-powerd` / `nvidia-smi -pl` + NVAPI V/F + `pciehp` 守卫 | 支持动态升压与解锁 VBIOS 下的 `-pl` 直调上限、分段/逐点 V/F 曲线（`jlpower-vf`）、混合模式下 `D3cold` 守卫（严禁在休眠态轮询 NVML） |
+| **MUX 独显直连 / 混合切换** | `efivarfs`（`OemMagicVariable`） | 仅写入两份实机快照之间的已知差异字节，写前备份、写后读回校验，确认后重启生效 |
+| **监控、托盘与桌面面板** | `jlpower-top` / `jlpower-powerstat` / `jlpower-gui` / KDE 托盘 | 终端实时看板、两点墙插功率估算与标定、PySide6 图形控制面板（含 Afterburner 风格 V/F 编辑器）、UPower `PowerProfiles` D-Bus 桥接与 KWin 快捷键 |
+| **外置散热器生态（可选）** | [`tools/pressurized-cooler`](tools/pressurized-cooler/) · [`tools/cooler-pwm-bridge`](tools/cooler-pwm-bridge/) · [`embedded`](embedded/) | 3D 打印下压压风风道/可调支架、外置 240 水冷 ESP32-S3/Arduino PWM 桥接，按当前电源档位联动泵/扇转速 |
 
 ---
 
-## 安装
+## 快速开始
+
+### 1. 依赖
+
+- 基础运行：`python`（3.12+）、`python-gobject`、`acpi_call`（或 `acpi_call-dkms`）、`ryzenadj`（AUR）
+- 图形面板与托盘（可选）：`pyside6`、`python-pyqtgraph`、`libayatana-appindicator`
+- 降压稳定性测试（可选）：`stress-ng`、`mprime` 等烤机工具
+
+### 2. 安装与自检
 
 ```bash
+git clone https://github.com/<your-username>/jiaolong-power.git
 cd jiaolong-power
-sudo ./install.sh            # 幂等；会关掉 TLP
-sudo jlpower-probe           # 第一步：确认四条通道都通
+
+# 安装 daemon、CLI、udev/sysctl 规则、systemd 服务、shell 补全与托盘/快捷键（幂等，不覆盖已有 /etc/jlpower 配置）
+sudo ./install.sh --with-gui
+
+# 1. 探测 EC / MUX / CPU / GPU 通道是否正常
+sudo jlpower-probe
+
+# 2. 运行离线与本机通道自检
+jlpower selftest
+
+# 3. 查看当前硬件状态与遥测
+jlpower status
+jlpower smu pmt
 ```
 
-依赖：`acpi_call`（pacman）、`ryzenadj`（AUR）、`stress-ng`（调优用）。
-GUI 部分**不需要额外包**：用的是系统的 python-gobject + AyatanaAppIndicator3。
+安装脚本会自动停用与本工具争抢 sysfs 的 `tlp`。如需自定义配置，修改 `/etc/jlpower/jlpower.toml` 或 `/etc/jlpower/profiles.toml` 后执行 `jlpower reload` 即可。
 
----
-
-## 日常用法
+### 3. 卸载与还原
 
 ```bash
-jlpower status          # 当前档位 / 电源 / 显卡模式 / 温度 / 风扇
-jlpower game            # 切游戏档（ai / office / battery / silent / present / dorm / dorm_game / unlimited 同理）
-jlpower auto            # 按插拔电自动选档
-jlpower restore         # 全部回到出厂默认（不动显卡模式）
-jlpower list            # 看所有档位
-```
-
-**三个入口**：
-
-1. 命令行：上面的 `jlpower`
-2. 全局快捷键：`Meta+Shift+F1..F6` 对应六个档位，`F7` = 自动
-   （系统设置 → 键盘 → 快捷键 里搜 `jlpower` 可改键）
-3. KDE 托盘 + 电池面板原生桥接：装完自动启动托盘，`jlpowerd` 同时托管 `org.freedesktop.UPower.PowerProfiles` / `net.hadess.PowerProfiles`，可在 KDE 电池面板直接切档（不需安装 `power-profiles-daemon`）
-
-热键走的是 `KWin 脚本 → jlpower-user（会话总线）→ jlpowerd（系统总线）` 这条链。
-`jlpower-user` 由自启动拉起；如果热键按了没反应，先查它：
-
-```bash
-pgrep -af jlpower-user          # 应该有一个进程
-gdbus call --session --dest org.jlpower.User --object-path /org/jlpower/User \
-  --method org.jlpower.User.GetStatus | head -c 80
-```
-
-### 档位表
-
-| 档位 | 键 | EC 模式 | CPU | dGPU | MUX |
-|---|---|---|---|---|---|
-| `game` 游戏/重载 | F1 | 狂暴 | EPP=performance，boost 开，不限频 | Dynamic Boost 开，V/F +300/+1500（上限 3150MHz） | 独显直连 |
-| `ai` AI/渲染 | F2 | 狂暴 | EPP=balance_performance，PPT 45/55/50W | Boost 开，cTGP+10，V/F 逐点 +330~+375/+1500（上限 3050MHz） | 独显直连（混合插电可锁频） |
-| `office` 插电办公 | F3 | 均衡 | EPP=balance_performance，boost 开 | Boost 开 | 混合 |
-| `present` 会议/演示 | F4 | 均衡 | EPP=balance_power，限 3.0GHz | Boost 开 | 不动 |
-| `silent` 夜深静音 | F5 | 办公+静音 | EPP=power，boost 关，限 2.4GHz，PPT 25W | Boost 关 | 混合 |
-| `battery` 拔电续航 | F6 | 办公+静音 | EPP=power，boost 关，限 3.2GHz，PPT 35W | Boost 关 | 混合 |
-| `dorm` 宿舍日常 | — | 办公 | EPP=balance_power，限 3.8GHz，PPT 25W | Boost 关，锁 1200/810MHz | 不动 |
-| `dorm_game` 宿舍游戏 | — | 均衡 | EPP=balance_performance，限 4.2GHz，PPT 32W | Boost 关，锁 ≤1950MHz | 不动 |
-| `unlimited` 极限解锁 | — | 狂暴 | EPP=performance，不限频，PPT 160/180W | Dynamic Boost 开，cTGP+60，+300/+1500 | 不动 |
-
-改档位参数：编 `/etc/jlpower/profiles.toml`，然后 `jlpower reload`。
-
----
-
-## 自动切换的边界
-
-- **自动**：插电 ↔ 拔电。插电套 `on_ac`（默认 office），拔电套 `on_battery`（默认 battery）。
-- **手动**：游戏 / AI / 静音 / 会议。
-- **MUX 永不自动写**：切档时如果目标档位要求另一种显卡模式，daemon 只发 D-Bus 信号；
-  托盘会弹一个 **30 秒倒计时** 的对话框，超时视为放弃（不重启）。你没点同意就绝不会写 EFI 变量。
-
-为什么 MUX 不能热切：独显直连是硬件通路，改完必须完整重启。**别相信任何号称能热切的工具。**
-
----
-
-## CPU 降压（Curve Optimizer）
-
-9955HX 走不了 `intel-undervolt`（Intel 专用）也走不了 `amdctl`（只到 Zen3），
-唯一通道是 **SMU 的 CO 偏移**：
-
-```bash
-sudo jlpower-tune status              # 看通道是否可用
-sudo jlpower-tune verify -10          # 写入 -10 并跑一轮完整验证
-sudo jlpower-tune sweep --from -5 --step -5 --to -40   # 逐档扫到失败
-sudo jlpower-tune report              # 结果表
-```
-
-判据不是「能开机」，而是：空闲 5 分钟无 MCE/WHEA + 满载 + 单核三轮全过。
-**CO 不稳的典型症状是低负载随机崩，不是跑分时崩。**
-
-扫出来的稳定值写进 `/etc/jlpower/profiles.toml` 的 `cpu_co` 字段，daemon 每次切档会重放
-（SMU 写入不持久，重启会丢）。
-
-详见 `docs/03-调参指南.md`。
-
----
-
-## 显卡模式（MUX）
-
-**支持快照 diff 标定**（当前默认 `verified = false`）。原理不是"改某个字节"，而是用 BIOS 自己产生的两种模式快照做模板，
-切换时**只改两份快照之间已知会变的那几个字节**，其余字节一个都不碰。
-
-> 混合模式现已可用：主线 `linux 7.3.7` + `nvidia-open 620.85.02` 已修复上游 #1507/#1535 回归（同时保留 `arch-linux-lts.efi` 兜底）；配合 `UPEPRPL` SSDT 补丁、`jlpower-pciehp` 与 `80-nvidia-pm.rules`，拔电可实现 dGPU `D3cold`（0 W）+ 核显 `low` + ASPM `powersave`（整机 ~20 W，约 3.5 小时续航）。注意外接 DP/HDMI 仍物理接在独显上。
-
-在 `N.1.15MRO19` 实测 direct 与 hybrid 只差 2 个字节：
-
-| 文件偏移 | payload 偏移 | direct | hybrid |
-|---|---|---|---|
-| `0x33` | `0x2F` | `0x01` | `0x00` |
-| `0x66` | `0x62` | `0x01` | `0x00` |
-
-日常用法：
-
-```bash
-jlpower mux status       # 当前生效 / 变量记录 / 快照 / 差异位置
-jlpower mux direct       # 切独显直连（问你是否重启）
-jlpower mux hybrid       # 切混合（问你是否重启）
-jlpower mux restore      # 从自动备份回退
-```
-
-换过 BIOS 版本之后要**重新采集快照**（老快照可能不再匹配）：
-
-```bash
-# 在模式 A 下
-jlpower mux snapshot
-# 进 BIOS 切到模式 B 并重启
-jlpower mux snapshot
-jlpower mux diff        # 确认差异位置没变
-```
-
-安全措施：写前自动备份到 `/var/lib/jlpower/mux-backups/`，只改差异字节，
-写完读回校验，写后恢复 immutable 标志。
-
-**最坏情况**（写坏变量导致无法 POST）见 `docs/02-风险与回退.md`，先读再动手。
-
-## 已知限制
-
-1. **MUX 必须重启**，没有热切换。
-2. **dGPU `D3cold` 已在主线 `linux 7.3.7` 恢复打通**：上游 `NVIDIA/open-gpu-kernel-modules` Issue #1507/#1535（`kthread` `nullfs` 回归）已于 `620.85.02` 修复（`Runtime D3 status: Enabled (fine-grained)`），已切回主线 `arch-linux.efi` 并保留 `arch-linux-lts.efi` 作为兜底；`battery`/`silent` 档位会同时把核显 DPM 设为 `low`、PCIe ASPM 设为 `powersave`（并在 `50-jlpower-resume.sh` 睡前切回 `performance` 保 `s2idle`）。
-3. **`ryzenadj -i` 读不到功耗**：Fire Range 的 PM table 版本（`0x00621202`）未被驱动识别，
-   写入可能有效但读不回来 —— 所以判据全部靠"行为"而不是"读数"。
-4. **EC 通道依赖 `acpi_call`**：内核升级后要重新 `modprobe acpi_call`（DKMS 包会处理）。
-5. **风扇曲线控制方式**：已通过 `0x0751 bit6` 门控 + Uniwill WMI（`\_SB.AMW0.WMBC` 写 `0x1804`/`0x1809`，`0–200` 刻度，`1` 代表停转）实现连续软件温控曲线（`jlpower fan curve [quiet|balanced|cool|JSON]`）与双风扇独立 PWM 设定，全程不置位 `0x0741 bit0`，按机身物理性能键即刻交还 EC 自动控制；上游 `uniwill-laptop` 因加载即置位 `0x0741 bit0` 屏蔽物理键仍明确不加载。
-
----
-
-## 文件位置
-
-| 路径 | 内容 |
-|---|---|
-| `/etc/jlpower/jlpower.toml` | 主配置（EV/AC 设备、EC 方法路径、寄存器地址） |
-| `/etc/jlpower/profiles.toml` | 六个档位定义（含插电轻量 `ksm` 与双 CCD 保守 `cpu_co = -20`） |
-| `/var/lib/jlpower/` | MUX 快照、备份、调优结果、状态 |
-| `/run/jlpower/state.json` | 运行时状态 |
-| `/run/jlpower/hud_mode.txt`、`hud_fan.txt` | 供 MangoHud 读取的纯 ASCII 实时遥测（见 `etc/MangoHud.conf.example`） |
-| `/var/log/jlpower/jlpower.log` | 日志 |
-| `~/.local/state/jlpower/tray.log` | 托盘日志（超 1 MiB 自动轮转为 `tray.log.1`） |
-| `journalctl -u jlpowerd -f` | 服务日志 |
-
-卸载：`sudo ./install.sh --uninstall`（保留 `/etc/jlpower`）。
-- 离线单元测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v`（58 项）。
-- NVIDIA V/F 曲线工具：`jlpower-vf dump / preview / apply / reset`（支持分段/逐点 `knots` 与 `point_deltas`，`D3cold` 下自动跳过）。
-- 独显根端口 `pciehp` 睡眠守卫：`jlpower-pciehp --scan / --status / --unbind`（由 `jlpower-pciehp.service` 在开机和睡前自动解绑）。
-- 可选 ACPI/SSDT 补丁工具：`sudo jlpower-acpi-patch status / build / install / rollback`（修补 `CPMACPV4` 声卡唤醒门控与 `UPEPRPL` `RTAC` 缺省保护）。
-- 按需应急显存 Swap：`tools/vram-swap/`（已装至 `/usr/local/bin/vram-swap`，仅建议插电跑超大工程时手动 `sudo vram-swap on [1-8]`）。
-
-## 一键安装 / 一键恢复原样
-
-```bash
-# 安装（幂等，可重复跑）
-sudo ./install.sh
-
-# 彻底恢复原样（先恢复硬件默认，再卸载全部组件与配置）
+# 先执行 restore 恢复硬件默认，再移除服务与文件（连配置一并清理）
 sudo ./uninstall.sh
 
-# 保留配置的卸载
+# 保留 /etc/jlpower 配置仅卸载程序
 sudo ./uninstall.sh --keep-config
-
-# 顺带把 TLP 重新启用
-sudo ./uninstall.sh --with-tlp
 ```
 
-`install.sh` 还会安装：systemd 单元、D-Bus 策略、唤醒 hook、udev 节能规则、
-sysctl 配置、Plasma 会话守卫脚本、KWin 快捷键脚本、shell 补全、文档。
+---
 
-`uninstall.sh` 不会碰：EFI 变量（MUX）、`/etc/cmdline.d`（你自己的内核参数）、
-KDE 输出配置。（注意：卸载前会先执行一次 `jlpower restore`，把 `0x0728` 静音位清零并将 `0x0751` 恢复为 `balanced`，按物理性能键可随时接管。）
+## 日常命令
 
-## 文档
+```bash
+jlpower status                     # 当前档位、EC 模式、MUX、温度、风扇转速与电池估算
+jlpower <profile>                  # 手动切档（见下表）
+jlpower auto                       # 按当前插/拔电状态自动选档
+jlpower restore                    # 恢复默认设置（不动 MUX）
+jlpower reload                     # 热重载 /etc/jlpower/*.toml
+
+jlpower smu pmt                    # 输出 Fire Range PM Table（PPT/STAPM/TDC/EDC/双CCD/每核频率温度）
+jlpower fan curve water            # 切换软件风扇曲线预设（quiet / balanced / cool / water / auto）
+jlpower battery-limit Long_Life    # 写入充电策略（Standard / Long_Life / Trickle）
+jlpower kbd 3 255,180,80           # 设置键盘背光亮度与 RGB
+```
+
+其它常用工具：
+
+- **`jlpower-top`**：终端实时监控（支持 `--once`、`--portrait`、`--calibrate-wall`），自动在混合模式独显 `D3cold` 下避让 NVML。
+- **`jlpower-powerstat`**：分源功耗统计与墙插功率两点标定（`sudo jlpower-powerstat --calibrate-wall 90:140 250:330 --save`）。
+- **`jlpower-gui`**：图形控制面板（Dashboard / CPU / GPU Afterburner V/F 编辑器 / System）。
+- **`jlpower-tune`**：CPU Curve Optimizer 自动化扫档与稳定性验证（`status` / `verify -15` / `sweep` / `report`）。
+- **`jlpower-vf`**：NVIDIA V/F 曲线调试工具（`dump` / `preview` / `apply` / `reset`）。
+- **全局快捷键**：安装后在 KDE 中默认绑定 `Meta+Shift+F1` ~ `F7`（对应主力档位及 `auto`），可在系统设置中修改。
+
+---
+
+## 预设档位（`etc/profiles.toml`）
+
+| 档位 | 用途 | EC 模式 | CPU 策略 | dGPU 策略 | 显示与平台 |
+|---|---|---|---|---|---|
+| `game` | 游戏 / 重载 | `beast` | 全核 ≤4.5 GHz，PPT 52/65/58 W（88 ℃），CO `-15`，EPP `performance` | `powerd` 开，`cTGP +60`，`+300/+1500 MHz`（≤3200 MHz） | 300 Hz，要求独显直连 |
+| `ai` | AI / 渲染 | `beast` | 全核不限频，PPT 50/60/55 W（88 ℃），CO `-15`，EPP `balance_performance` | `powerd` 开，`cTGP +60`，逐点 V/F `+330~+375/+1500 MHz`（≤3150 MHz） | 300 Hz，直连（混模插电可锁频） |
+| `office` | 插电办公 | `balanced` | 全核不限频，Boost 开，CO `-15`，EPP `balance_performance` | `powerd` 开，`cTGP +0` | 240 Hz |
+| `present` | 会议 / 演示 | `balanced` + 静音 | 全核 ≤3.0 GHz，CO `-15`，EPP `balance_power` | `powerd` 开，锁频 ≤1200/810 MHz | 240 Hz |
+| `dorm` | 宿舍日常 | `office` | 全核 ≤3.8 GHz，PPT 25/32/28 W（80 ℃），EPP `balance_power` | `powerd` 关，锁频 ≤1200/810 MHz | 240 Hz，墙插目标 ≤85 W |
+| `dorm_game` | 宿舍游戏 | `balanced` | 全核 ≤4.2 GHz，PPT 32/40/36 W（82 ℃），EPP `balance_performance` | `powerd` 关，锁频 ≤1950 MHz | 240 Hz，墙插目标 ≤145 W |
+| `unlimited` | 极限解锁 | `beast` | 不限频，PPT 160/180/170 W，TDC 140 A（95 ℃，看门狗 102 ℃） | `powerd` 开，`cTGP +60`，`+350/+1500 MHz` | 300 Hz，外接散热测试用 |
+| `silent` | 夜深静音 | `office` + 静音 | 关 Boost，≤2.4 GHz，PPT 25/35/30 W（80 ℃），EPP `power` | `powerd` 关，锁频 ≤1200/810 MHz | 60 Hz，ASPM `powersave` |
+| `battery` | 拔电续航 | `office` + 静音 | `4c/8t`，≤3.6 GHz，PPT 25/32/28 W（78 ℃），EPP `power` | `powerd` 关，锁频 ≤1200/810 MHz（混模交由 `D3cold`） | 60 Hz，ABM 2，ASPM `powersupersave` |
+
+---
+
+## MUX 显卡模式切换
+
+MUX 切换通过修改 BIOS 的 `OemMagicVariable` 实现，**必须完整重启后生效**。换过 BIOS 版本后变量布局可能发生变化（例如 `N.1.15` 差异为 2 字节，升级至 `N.1.40` 后变为 1 字节），因此请先采集实机快照再启用写开关：
+
+```bash
+# 1. 在当前模式下保存一份快照
+jlpower mux snapshot
+
+# 2. 进 BIOS 切换到另一种显卡模式并重启，再保存第二份快照
+jlpower mux snapshot
+
+# 3. 核对差异字节偏移，确认后将 /etc/jlpower/jlpower.toml 中 [mux] verified 改为 true
+jlpower mux diff
+```
+
+之后可通过 `jlpower mux direct` / `jlpower mux hybrid` / `jlpower mux restore` 安全切换。
+
+---
+
+## 仓库结构
+
+```text
+.
+├── bin/                   # CLI 入口、守护进程 jlpowerd、监控、调优与补丁工具
+├── lib/jlpower/           # 核心引擎、SMU/EC/GPU/MUX 后端、风扇曲线、PPD 桥接
+├── gui/jlpower_gui/       # PySide6 图形控制面板与 Afterburner 风格 V/F 编辑器
+├── tray/                  # 系统托盘程序
+├── etc/                   # 主配置、档位表、udev / sysctl / modprobe / Plasma env
+├── systemd/               # systemd 服务与唤醒重放 hook
+├── completions/           # fish / bash / zsh 自动补全生成与产物
+├── kwin/                  # KDE KWin 全局快捷键脚本
+├── tools/
+│   ├── ryzen-pmtable-dkms/# Fire Range PM Table 只读内核模块
+│   ├── uniwill-laptop-dkms/# X6xR55xK 适配补丁版 uniwill-laptop DKMS
+│   ├── pressurized-cooler/# 3D 打印压风散热器模型（STL / 3MF / 参数化脚本）
+│   ├── cooler-pwm-bridge/ # 宿主机 <-> 外置水冷/风扇控制器串口/UDP 桥接
+│   └── vram-swap/         # 按需开启的显存 NBD Swap 工具
+├── embedded/              # ESP32-S3 水冷/风机控制器 ESP-IDF 固件
+├── tests/                 # 离线单元测试（共 110 项，无需 root 或实机硬件）
+└── docs/                  # 详细设计与实测记录
+```
+
+运行离线单元测试：
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+```
+
+---
+
+## 已知边界与实机实测记录
+
+1. **280 W 原装适配器与双烤供电分配**：整机实测直流上限约 `278 W`（墙插 ~`330 W`）。开启 `nvidia-powerd` 时，GPU 跑满 `195–200 W` 会触发 NVPCF 将 CPU 压低至 ~`35 W`；关闭 `nvidia-powerd` 且在解锁运行时功耗限制的 VBIOS 下，可通过 `dgpu_power_limit = 150`（底层调用 `nvidia-smi -pl`）跑出 `150 W GPU + 80 W CPU` 的均衡双烤，防止 EC 触发 `60 W / 80 A` 电源保底钳位。
+2. **双 CCD 小芯片与热流密度**：`9955HX` 在笔记本热管 + 外置水冷条件下，持续供电甜点约在 `95–115 W`（`~80–88 ℃`）；单烤拉至 `150 W` 会因微小 CCD 裸晶界面热阻快速撞及 `~98 ℃` 温墙。
+3. **混合模式外接显示**：本机 HDMI / Type-C 视频输出物理直连独显；混合模式下外接显示器会使 dGPU 保持唤醒并退出 `D3cold`。
+4. **SMU 写入持久性**：`ryzenadj` 与 Curve Shaper 参数在重启与深度休眠后会丢失，已由 `systemd/50-jlpower-resume.sh` 和 `jlpowerd` 切档流程自动重放。
+
+---
+
+## 文档导航
 
 | 文档 | 内容 |
 |---|---|
-| [docs/00-速查.md](docs/00-速查.md) | 一页纸日常速查 |
-| [docs/01-架构与原理.md](docs/01-架构与原理.md) | 模块划分与数据流 |
-| [docs/02-风险与回退.md](docs/02-风险与回退.md) | 风险清单与救援流程 |
-| [docs/03-调参指南.md](docs/03-调参指南.md) | CO 降压、功耗调优、电池实测 |
-| [docs/04-EC寄存器表.md](docs/04-EC寄存器表.md) | EC 寄存器语义与实测值 |
-| [docs/05-验收清单.md](docs/05-验收清单.md) | 安装/改动后的验证步骤 |
-| [docs/06-档位详解与电池报告.md](docs/06-档位详解与电池报告.md) | 六档参数与设计理由 |
-| **[docs/07-交接文档.md](docs/07-交接文档.md)** | **接手项目先看这个** |
+| [docs/00-速查.md](docs/00-速查.md) | 常用命令与日常操作速查 |
+| [docs/01-架构与原理.md](docs/01-架构与原理.md) | 模块边界、权限模型与控制链路 |
+| [docs/02-风险与回退.md](docs/02-风险与回退.md) | 风险项与救援回退流程 |
+| [docs/03-调参指南.md](docs/03-调参指南.md) | CO 降压、PPT / TDC / Tctl、dGPU 功耗与频率标定 |
+| [docs/04-EC寄存器表.md](docs/04-EC寄存器表.md) | `X6xR55xK` 实测 EC 寄存器映射与约束 |
+| [docs/05-验收清单.md](docs/05-验收清单.md) | 安装与改动后的核验项 |
+| [docs/06-档位详解与电池报告.md](docs/06-档位详解与电池报告.md) | 9 套档位参数说明与续航实测 |
+| [docs/07-交接文档.md](docs/07-交接文档.md) | 调试历程与各阶段变更记录 |
+| [docs/08-外置240水冷装机实操手册.md](docs/08-外置240水冷装机实操手册.md) | 外置 240 水冷改装与注液排气说明 |
+| [docs/09-控制面板设计方案.md](docs/09-控制面板设计方案.md) | `jlpower-gui` 界面与架构设计 |
+
+---
+
+## 开源协议
+
+本项目主体代码与文档采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源协议。
+
+仓库内包含以下特定许可的子组件（保留其原有许可协议）：
+- [`tools/uniwill-laptop-dkms/`](tools/uniwill-laptop-dkms/)：遵循上游内核驱动的 `GPL-2.0-or-later`
+- [`tools/ryzen-pmtable-dkms/`](tools/ryzen-pmtable-dkms/)：`GPL-2.0`
+- [`kwin/jlpower-shortcuts/`](kwin/jlpower-shortcuts/)：`MIT`
