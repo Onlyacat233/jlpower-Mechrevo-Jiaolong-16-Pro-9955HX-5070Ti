@@ -1,3 +1,3 @@
 {
-    "idf.currentSetup": "/home/NekoMiao/SDK/espressif/v6.1.1/esp-idf"
+    "idf.currentSetup": "${env:IDF_PATH}"
 }

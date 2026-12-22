@@ -17,7 +17,7 @@
 
 ## 环境
 
-- ESP-IDF **v6.1.1**（本机：`/home/NekoMiao/SDK/espressif/v6.1.1/esp-idf`）
+- ESP-IDF **v6.1.1**（示例路径：`$HOME/esp/v6.1.1/esp-idf`）
 - 主机侧协议单测只需要 `cc` / `make`，不需要 IDF。
 
 ## 快速开始
@@ -32,7 +32,7 @@ make -C test
 ./tools/build_matrix.sh
 
 # 3. 只构建一个组合
-. /home/NekoMiao/SDK/espressif/v6.1.1/esp-idf/export.sh
+. "$HOME/esp/v6.1.1/esp-idf/export.sh"
 idf.py -B build/water-esp32s3 \
   -D SDKCONFIG=$PWD/build/water-esp32s3/sdkconfig \
   -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/roles/water.defaults" \

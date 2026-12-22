@@ -392,7 +392,7 @@ def main() -> None:
         sz_kb = (out_dir / fname).stat().st_size / 1024.0
         print(f"  {fname:<36} {info['count']:2d} items | {info['span_x']:5.1f} x {info['span_y']:5.1f} x {info['max_z']:5.1f} mm | {sz_kb:6.1f} KB | OK")
 
-    render_plates_overview(infos, Path("/home/NekoMiao/.gemini/antigravity/brain/0523c005-e3f1-40de-adae-6a7673cbf217/plates_3mf_preview_v2.png"))
+    render_plates_overview(infos, Path(__file__).resolve().parent / "plates_3mf_preview_v2.png")
 
 
 if __name__ == "__main__":
