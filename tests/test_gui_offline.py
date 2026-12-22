@@ -558,6 +558,41 @@ class TestGuiOffline(unittest.TestCase):
         self.assertEqual(saved["watcher"]["game_profile"], "game")
         self.assertIn("hardware", saved)  # 其它配置段保持不变
 
+    def test_system_page_ec_unlock_card_sync_and_dispatch(self) -> None:
+        system = self.window.system_page
+        system._on_connection_changed(True, "")
+        system._on_status({
+            "ec_unlock": {
+                "available": True,
+                "raw": 0x20,
+                "smu_disabled": True,
+                "gpb2_disabled": False,
+                "reg_0741": 0x04,
+                "gpu": {"ctgp_offset": 60, "db_offset": 25},
+                "dc_power": {"available": True, "dc_in_w": 104, "sys_w": 93, "adapter_v": 20.0, "adapter_a": 5.2},
+            }
+        })
+        self.assertEqual(system.ecu_badge.text(), "已解锁 SMU (0x20)")
+        self.assertTrue(system.ecu_smu_box.isChecked())
+        self.assertFalse(system.ecu_gpb2_box.isChecked())
+        self.assertEqual(system.ecu_ctgp_spin.value(), 60)
+        self.assertEqual(system.ecu_db_spin.value(), 25)
+        self.assertIn("DC-IN 104W", system.ecu_detail.text())
+
+        system.ecu_gpb2_box.setChecked(True)
+        self.assertTrue(wait_until(lambda: ("SetEcUnlock", "full") in self.client.calls, 3))
+        system._on_ec_unlock_done({"ok": True, "detail": "0x09EE=0x21", "ec_unlock": {"smu_disabled": True, "gpb2_disabled": True}}, "full")
+        self.assertEqual(system.ecu_badge.text(), "全解锁 (0x21)")
+
+        system.ecu_ctgp_spin.setValue(45)
+        system.ecu_db_spin.setValue(20)
+        system.ecu_gpu_btn.click()
+        self.assertTrue(wait_until(lambda: ("SetEcUnlock", "gpu ctgp=45 db=20") in self.client.calls, 3))
+        system._on_ec_unlock_done({"ok": True, "detail": "ctgp=45W db=20W"}, "gpu")
+
+        system.ecu_off_btn.click()
+        self.assertTrue(wait_until(lambda: ("SetEcUnlock", "off") in self.client.calls, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -650,7 +650,14 @@ class MainWindow(QMainWindow):
     def _on_telemetry_sample(self, data: dict) -> None:
         if not isinstance(data, dict):
             return
-        self.set_wall_power(_to_float(data.get("wall_w")))
+        watts = _to_float(data.get("wall_w"))
+        self._wall_w = watts
+        ecp = data.get("ec_power") if isinstance(data.get("ec_power"), dict) else {}
+        dc_in = _to_float(ecp.get("dc_in_w"))
+        if watts is not None and dc_in is not None:
+            self.topbar.set_chip("wall", f"{watts:.1f} W · DC {dc_in:.0f}W")
+        else:
+            self.topbar.set_chip("wall", f"{watts:.1f} W" if watts is not None else "— W")
 
     def _show_dashboard_message(self, text: str) -> None:
         self._status_bar.showMessage(str(text)[:200], 6000)

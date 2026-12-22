@@ -474,6 +474,37 @@ class TestDashboardProfiles(unittest.TestCase):
         self.assertIn("240Hz", dorm_tags)
         self.assertIn("CPU 25W", dorm_tags)
 
+    def test_hud_power_reads_fresh_and_ignores_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "hud_power.txt"
+            paths = TelemetryPaths(
+                rapl_package=Path(td) / "no_rapl",
+                rapl_max_range=Path(td) / "no_max",
+                rapl_core=Path(td) / "no_core",
+                hwmon_root=Path(td) / "no_hwmon",
+                cpu_freq=Path(td) / "no_freq",
+                hud_mode=Path(td) / "no_mode",
+                hud_fan=Path(td) / "no_fan",
+                hud_power=hp,
+                power_state=Path(td) / "no_ps",
+                nvme_root=Path(td) / "no_nvme",
+                battery_status=Path(td) / "no_bat",
+                battery_current=Path(td) / "no_cur",
+                battery_voltage=Path(td) / "no_v",
+                jlpower_toml=Path(td) / "no_toml",
+                drm_root=Path(td) / "no_drm",
+            )
+            col = TelemetryCollector(paths=paths)
+            s_missing = col.collect()
+            self.assertIsNone(s_missing["ec_power"])
+
+            hp.write_text("DC_IN=104 SYS=93 V=20.0 A=5.2\n", encoding="utf-8")
+            s_fresh = col.collect()
+            self.assertEqual(
+                s_fresh["ec_power"],
+                {"dc_in_w": 104, "sys_w": 93, "adapter_v": 20.0, "adapter_a": 5.2},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
